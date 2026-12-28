@@ -1,0 +1,17 @@
+{
+  "name": "codex-mcp-http-plugin",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Codex 的 MCP 插件（Streamable HTTP，/mcp 端点）：支持 IP 调用、局域网自定义域名与 Windows 登录静默自启动（无窗口），零 npm 依赖",
+  "license": "MIT",
+  "author": "ydalzcynebr520",
+  "type": "module",
+  "main": "server.mjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node test-client.mjs"
+  }
+}
