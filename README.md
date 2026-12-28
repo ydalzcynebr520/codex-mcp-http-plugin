@@ -5,6 +5,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](#)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](#)
 [![Version](https://img.shields.io/badge/version-1.0.1-blue)](./CHANGELOG.md)
+[![Codex Plugin](https://img.shields.io/badge/Codex%20Plugin-1.0.1-blueviolet)](./.codex-plugin/plugin.json)
 
 > 给 [Codex](https://github.com/openai/codex) 使用的零依赖 MCP HTTP 插件：把运行它的 Windows 电脑变成 Codex 可调用的本机工具集，支持 `http://<IP>:<端口>/mcp` 调用，并随 Windows 登录静默自启动（不显示任何界面）。
 
@@ -32,6 +33,11 @@
 
 ```
 codex-mcp-http-plugin/
+├─ .codex-plugin/plugin.json  Codex 插件清单（名称、版本、展示信息、图标）
+├─ .mcp.json                  Codex 插件 MCP 配置（127.0.0.1:8765/mcp，令牌从 CODEX_MCP_TOKEN 读取）
+├─ .agents/plugins/marketplace.json  本仓库作为 Codex 本地插件市场的清单
+├─ assets/icon.svg           插件图标（512×512）
+├─ skills/codex-mcp-http/SKILL.md    随插件提供的技能说明
 ├─ server.mjs          MCP Streamable HTTP 服务器（零依赖，9 个内置工具）
 ├─ install.ps1         一键安装：注册 Codex 配置 + 自启动 + 启动服务 + 防火墙
 ├─ uninstall.ps1       卸载：停服务、删自启动、移除 Codex 配置段、可选删目录
@@ -39,7 +45,7 @@ codex-mcp-http-plugin/
 ├─ test-client.mjs     MCP 自检客户端（31 项检查，插件目录内或 --url/--token 远程运行）
 ├─ query-tools.mjs     远程查询工具清单 / 调用工具（可拷到其他局域网设备，零依赖）
 ├─ config.example.json 配置文件示例（实际 config.json 由 install.ps1 生成，不提交到仓库）
-├─ package.json
+├─ package.json / package-lock.json
 ├─ SECURITY.md         安全模型、风险说明与加固建议
 ├─ CODE_REVIEW.md      代码审查报告（含 file:line 证据与修复记录）
 ├─ CHANGELOG.md        变更日志
@@ -56,6 +62,27 @@ codex-mcp-http-plugin/
 ---
 
 ## 安装
+
+### 方式 A：作为 Codex 插件安装（Codex 桌面版 / CLI）
+
+本仓库本身就是一个 Codex 插件，同时可作为本地插件市场使用：
+
+```powershell
+# 先按「方式 B」运行 install.ps1，让本地 MCP HTTP 服务保持运行
+codex plugin marketplace add ydalzcynebr520/codex-mcp-http-plugin
+codex plugin add codex-mcp-http-plugin@codex-mcp-http-plugin
+```
+
+插件的 `.mcp.json` 连接 `http://127.0.0.1:8765/mcp`，访问令牌从环境变量 `CODEX_MCP_TOKEN` 读取，设置后重启 Codex：
+
+```powershell
+setx CODEX_MCP_TOKEN "<访问令牌>"   # 令牌由 install.ps1 生成，或运行 .\service.ps1 status 查看
+```
+
+> 插件负责 Codex 侧的 MCP 连接与工具清单；MCP HTTP 服务端仍需用「方式 B」安装并保持运行。
+> 如果已经运行过 `install.ps1`，`~/.codex/config.toml` 中已有 `[mcp_servers.codex_http_tools]` 段，Codex 会自动加载同一服务；此时安装插件后即可在 Codex 插件列表中看到 **Codex MCP HTTP Plugin**（同名 MCP 服务器会自动去重）。
+
+### 方式 B：运行安装脚本（服务端 + Codex 配置 + 自启动）
 
 ```powershell
 git clone https://github.com/ydalzcynebr520/codex-mcp-http-plugin.git
@@ -102,7 +129,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 ### 1）Codex 自动加载（默认）
 
-Codex 启动时读取 `~/.codex/config.toml`，看到 `[mcp_servers.codex_http_tools]` 的 `url` 后，通过 Streamable HTTP 自动连接本插件并加载全部工具，无需手动操作。
+Codex 启动时读取 `~/.codex/config.toml`，看到 `[mcp_servers.codex_http_tools]` 的 `url` 后，通过 Streamable HTTP 自动连接本插件并加载全部工具，无需手动操作。若以 Codex 插件方式安装（见「安装 → 方式 A」），则由插件的 `.mcp.json` 提供同一份 MCP 配置。
 
 验证 Codex 是否识别到配置：
 
@@ -316,6 +343,7 @@ node query-tools.mjs --url http://<本机IP>:8765/mcp --token <访问令牌> --c
 - 模拟登录运行启动文件夹 VBS 后服务自动拉起，进程无窗口（`MainWindowHandle = 0`）
 - 通过局域网 IP 访问 `/health` 与 `/mcp`（`tools/list`、`tools/call`）正常
 - 边界验证：11 MB 请求体返回 HTTP 413；`http_fetch` 12 MB 响应截断到 10 MB 并提示；`run_powershell` 4.5 MB 输出带截断标注；损坏的 `config.json` 自动备份后重建；非法端口回退 8765
+- Codex 插件封装验证：`codex plugin marketplace add`、`codex plugin add` 可安装并启用本插件，`codex mcp get codex_http_tools` 可识别插件提供的 `streamable_http` 配置，`codex exec` 端到端调用 `codex_http_tools/get_system_info` 成功
 
 更细的审查证据与实验记录见 [CODE_REVIEW.md](./CODE_REVIEW.md)。
 

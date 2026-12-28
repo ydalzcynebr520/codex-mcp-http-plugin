@@ -31,6 +31,12 @@
 - 新增 `CHANGELOG.md`（本文件）
 - `package.json`：版本号更新为 `1.0.1`，描述同步
 
+### 插件封装（Codex 插件与社区收录）
+
+- 新增 `.codex-plugin/plugin.json`、`.mcp.json`、`.agents/plugins/marketplace.json`、`assets/icon.svg`、`skills/codex-mcp-http/SKILL.md`、`.codexignore`
+- 新增 `.github/workflows/hol-plugin-scanner.yml`、`.github/dependabot.yml`、`package-lock.json`
+- 支持 `codex plugin marketplace add ydalzcynebr520/codex-mcp-http-plugin` 与 `codex plugin add codex-mcp-http-plugin@codex-mcp-http-plugin`；公共仓库的 `.mcp.json` 使用 `bearer_token_env_var = "CODEX_MCP_TOKEN"`，不包含访问令牌
+
 ## [1.0.0] - 2026-12-29
 
 首次公开发布。

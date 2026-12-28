@@ -1,0 +1,42 @@
+{
+  "name": "codex-mcp-http-plugin",
+  "version": "1.0.1",
+  "description": "给 Codex 使用的零依赖 MCP HTTP 插件：把运行它的 Windows 电脑变成可通过 /mcp 调用的本机工具集，支持 IP / 局域网自定义域名调用与登录静默自启动。",
+  "author": {
+    "name": "ydalzcynebr520",
+    "url": "https://github.com/ydalzcynebr520"
+  },
+  "homepage": "https://github.com/ydalzcynebr520/codex-mcp-http-plugin",
+  "repository": "https://github.com/ydalzcynebr520/codex-mcp-http-plugin",
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "mcp",
+    "model-context-protocol",
+    "streamable-http",
+    "windows",
+    "powershell",
+    "autostart"
+  ],
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Codex MCP HTTP Plugin",
+    "shortDescription": "Windows local MCP HTTP tools for Codex over /mcp",
+    "longDescription": "将本机运行的 Codex MCP HTTP 服务（默认 http://127.0.0.1:8765/mcp）作为 Codex 插件加载，提供 PowerShell、文件读写、目录浏览、截图、剪贴板、HTTP 请求、打开链接、系统信息、等待等 9 个 Windows 本机工具。服务支持 Bearer Token 鉴权、IP / 局域网自定义域名访问，并可通过 Windows 登录静默自启动（无窗口）。",
+    "developerName": "ydalzcynebr520",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/ydalzcynebr520/codex-mcp-http-plugin",
+    "defaultPrompt": [
+      "Show my Windows system info",
+      "Run a PowerShell command on this PC",
+      "List files in the current directory"
+    ],
+    "brandColor": "#0078D6",
+    "composerIcon": "./assets/icon.svg"
+  }
+}
