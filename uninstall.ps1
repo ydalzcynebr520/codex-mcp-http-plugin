@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Codex MCP HTTP 插件 —— 卸载脚本
@@ -48,16 +48,6 @@ $CodexToml  = Join-Path $CodexHome 'config.toml'
 function Write-Step { param([string]$Message) Write-Host "`n==> $Message" -ForegroundColor Cyan }
 function Write-Ok   { param([string]$Message) Write-Host "    [OK] $Message" -ForegroundColor Green }
 function Write-Tip  { param([string]$Message) Write-Host "    [提示] $Message" -ForegroundColor Yellow }
-
-function Get-ConfiguredPort {
-    try {
-        if (Test-Path -LiteralPath $ConfigPath) {
-            $c = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($c.port) { return [int]$c.port }
-        }
-    } catch {}
-    return 8765
-}
 
 Write-Host ''
 Write-Host '===============================================' -ForegroundColor DarkGray

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Codex MCP HTTP 插件 —— 一键安装脚本
@@ -95,7 +95,13 @@ function Read-Config {
             $existing = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
             foreach ($p in $existing.PSObject.Properties) { $cfg[$p.Name] = $p.Value }
         } catch {
-            Write-Tip "现有 config.json 无法解析，将重新生成: $($_.Exception.Message)"
+            $broken = $ConfigPath + '.broken-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+            try { Copy-Item -LiteralPath $ConfigPath -Destination $broken -Force } catch { $broken = $null }
+            if ($broken) {
+                Write-Tip "现有 config.json 无法解析，已备份到 $broken，将重新生成: $($_.Exception.Message)"
+            } else {
+                Write-Tip "现有 config.json 无法解析，将重新生成: $($_.Exception.Message)"
+            }
         }
     }
     if (-not $cfg['name']) { $cfg['name'] = 'codex-http-tools' }
@@ -103,6 +109,8 @@ function Read-Config {
     if (-not $cfg['port']) { $cfg['port'] = 8765 }
     if ($Port -gt 0) { $cfg['port'] = $Port }
     if (-not $cfg['path']) { $cfg['path'] = '/mcp' }
+    $cfg['path'] = '/' + ([string]$cfg['path']).Trim('/')
+    if ($cfg['path'] -eq '/') { $cfg['path'] = '/mcp' }
     if (-not $cfg['token']) {
         $bytes = New-Object byte[] 24
         $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -176,7 +184,7 @@ function Set-TomlSection {
 }
 
 function Update-CodexConfig {
-    param([string]$Name, [int]$Port, [string]$Token)
+    param([string]$Name, [int]$Port, [string]$Token, [string]$EndpointPath = '/mcp')
     $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
     if (-not (Test-Path -LiteralPath $codexHome)) { New-Item -ItemType Directory -Force -Path $codexHome | Out-Null }
     $tomlPath = Join-Path $codexHome 'config.toml'
@@ -189,7 +197,7 @@ function Update-CodexConfig {
     }
     $block = @(
         "[mcp_servers.$Name]"
-        "url = `"http://127.0.0.1:$Port/mcp`""
+        "url = `"http://127.0.0.1:$Port$EndpointPath`""
         "http_headers = { `"Authorization`" = `"Bearer $Token`" }"
         'startup_timeout_sec = 20'
         'tool_timeout_sec = 300'
@@ -311,7 +319,7 @@ Write-Step '4/6 注册到 Codex (~/.codex/config.toml)'
 if ($NoCodexConfig) {
     Write-Tip '已跳过（-NoCodexConfig）'
 } else {
-    $r = Update-CodexConfig -Name $ServerName -Port $Port -Token $cfg['token']
+    $r = Update-CodexConfig -Name $ServerName -Port $Port -Token $cfg['token'] -EndpointPath $cfg['path']
     Write-Ok "已写入 [mcp_servers.$ServerName] -> $($r.Path)"
     if ($r.Backup) { Write-Ok "原配置已备份: $($r.Backup)" }
 }

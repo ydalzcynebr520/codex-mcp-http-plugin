@@ -21,7 +21,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const PLUGIN_VERSION = '1.0.0';
+const PLUGIN_VERSION = '1.0.1';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CONFIG_PATH = path.join(__dirname, 'config.json');
@@ -33,6 +33,7 @@ const SHOTS_DIR = path.join(__dirname, 'screenshots');
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
+const MAX_FETCH_RESPONSE_BYTES = 10 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // 配置与日志
@@ -87,7 +88,14 @@ function loadConfig() {
     try {
       raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8').replace(/^\uFEFF/, ''));
     } catch (err) {
-      log('ERROR', `config.json 解析失败，将使用默认配置: ${err.message}`);
+      // 解析失败时先备份原文件，避免直接覆盖导致用户原配置（含令牌）丢失
+      const brokenPath = CONFIG_PATH + '.broken-' + timestampForFile();
+      try {
+        fs.copyFileSync(CONFIG_PATH, brokenPath);
+        log('ERROR', `config.json 解析失败，已备份到 ${brokenPath}，将使用默认配置: ${err.message}`);
+      } catch {
+        log('ERROR', `config.json 解析失败，将使用默认配置: ${err.message}`);
+      }
       needWrite = true;
     }
   } else {
@@ -101,10 +109,17 @@ function loadConfig() {
   }
   cfg.name = String(cfg.name || 'codex-http-tools');
   cfg.host = String(cfg.host || '0.0.0.0');
-  cfg.port = Number(cfg.port) || 8765;
+  const portNum = Number(cfg.port);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    if (raw && raw.port !== undefined) log('WARN', `config.json 中的 port 无效 (${JSON.stringify(raw.port)})，改用 8765`);
+    cfg.port = 8765;
+  } else {
+    cfg.port = portNum;
+  }
   cfg.path = normalizePath(cfg.path);
   cfg.requireToken = cfg.requireToken !== false;
-  cfg.maxOutputChars = Number(cfg.maxOutputChars) || 200000;
+  const maxOut = Math.floor(Number(cfg.maxOutputChars));
+  cfg.maxOutputChars = Number.isFinite(maxOut) && maxOut >= 1 ? maxOut : 200000;
 
   if (needWrite) {
     try {
@@ -162,16 +177,23 @@ const CMD_EXE = fs.existsSync('C:\\Windows\\System32\\cmd.exe') ? 'C:\\Windows\\
 
 function killProcessTree(pid) {
   if (!pid) return;
+  // 交给 taskkill /T /F 结束整棵进程树；必须等 taskkill 自己完成枚举，
+  // 不能在它开始前就用 process.kill(pid) 杀掉父进程，否则孙进程会残留（Windows 上已实测）。
   try {
     const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-    killer.on('error', () => {});
+    killer.on('error', () => {
+      try {
+        process.kill(pid);
+      } catch {
+        /* 忽略 */
+      }
+    });
   } catch {
-    /* 忽略 */
-  }
-  try {
-    process.kill(pid);
-  } catch {
-    /* 忽略 */
+    try {
+      process.kill(pid);
+    } catch {
+      /* 忽略 */
+    }
   }
 }
 
@@ -186,7 +208,14 @@ function runProcess(exe, args, options = {}) {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (err) {
-      resolve({ code: -1, stdout: '', stderr: String((err && err.message) || err), timedOut: false });
+      resolve({
+        code: -1,
+        stdout: '',
+        stderr: String((err && err.message) || err),
+        timedOut: false,
+        stdoutTruncated: false,
+        stderrTruncated: false,
+      });
       return;
     }
 
@@ -195,6 +224,8 @@ function runProcess(exe, args, options = {}) {
     const errChunks = [];
     let outLen = 0;
     let errLen = 0;
+    let outTruncated = false;
+    let errTruncated = false;
     let timedOut = false;
     let settled = false;
 
@@ -208,12 +239,16 @@ function runProcess(exe, args, options = {}) {
       if (outLen < MAX_CAPTURE) {
         outChunks.push(chunk);
         outLen += chunk.length;
+      } else {
+        outTruncated = true;
       }
     });
     child.stderr.on('data', (chunk) => {
       if (errLen < MAX_CAPTURE) {
         errChunks.push(chunk);
         errLen += chunk.length;
+      } else {
+        errTruncated = true;
       }
     });
 
@@ -232,6 +267,8 @@ function runProcess(exe, args, options = {}) {
         stdout: decoder.decode(Buffer.concat(outChunks)),
         stderr: decoder.decode(Buffer.concat(errChunks)),
         timedOut,
+        stdoutTruncated: outTruncated,
+        stderrTruncated: errTruncated,
       });
     };
 
@@ -378,8 +415,12 @@ async function toolRunPowerShell(args) {
   lines.push(`exit_code: ${result.code}${result.timedOut ? ` (超时 ${timeoutSec}s，进程已终止)` : ''}`);
   lines.push(`shell: ${shell}`);
   lines.push(`cwd: ${cwd}`);
-  lines.push('--- stdout ---\n' + (result.stdout.trim() ? truncate(result.stdout) : '(空)'));
-  if (result.stderr.trim()) lines.push('--- stderr ---\n' + truncate(result.stderr));
+  const outFlag = result.stdoutTruncated ? '（超过 4 MB，超出部分已丢弃）' : '';
+  lines.push(`--- stdout${outFlag} ---\n` + (result.stdout.trim() ? truncate(result.stdout) : '(空)'));
+  if (result.stderr.trim()) {
+    const errFlag = result.stderrTruncated ? '（超过 4 MB，超出部分已丢弃）' : '';
+    lines.push(`--- stderr${errFlag} ---\n` + truncate(result.stderr));
+  }
 
   const text = truncate(lines.join('\n'));
   return textResult(text, result.code !== 0 || result.timedOut);
@@ -543,6 +584,45 @@ async function toolClipboard(args) {
   throw new Error('action 必须是 "get" 或 "set"');
 }
 
+// 分块读取响应体，最多读取 maxBytes 字节后中止，避免大响应一次性读入内存
+async function readResponseLimited(resp, maxBytes) {
+  if (!resp.body) return { buf: Buffer.alloc(0), truncated: false };
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  let truncated = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (total + value.byteLength > maxBytes) {
+        const remain = maxBytes - total;
+        if (remain > 0) {
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, remain));
+          total += remain;
+        }
+        truncated = true;
+        try {
+          await reader.cancel();
+        } catch {
+          /* 忽略 */
+        }
+        break;
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      total += value.byteLength;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* 忽略 */
+    }
+  }
+  return { buf: Buffer.concat(chunks), truncated };
+}
+
 async function toolHttpFetch(args) {
   let url;
   try {
@@ -574,7 +654,7 @@ async function toolHttpFetch(args) {
       signal: controller.signal,
     });
     const ct = resp.headers.get('content-type') || '';
-    const buf = Buffer.from(await resp.arrayBuffer());
+    const { buf, truncated } = await readResponseLimited(resp, MAX_FETCH_RESPONSE_BYTES);
     const looksText = /text|json|xml|javascript|html|css|yaml|csv|markdown/i.test(ct) || !buf.subarray(0, 1024).includes(0);
     let bodyStr;
     if (method === 'HEAD') bodyStr = '(HEAD 请求无正文)';
@@ -584,6 +664,10 @@ async function toolHttpFetch(args) {
       if (bodyStr.length > maxChars) {
         bodyStr = bodyStr.slice(0, maxChars) + `\n…（正文已截断，共 ${buf.length} 字节）`;
       }
+    }
+    if (truncated) {
+      const limitMB = Math.round(MAX_FETCH_RESPONSE_BYTES / 1048576);
+      bodyStr += `\n…（响应体超过 ${limitMB} MB 上限，仅读取前 ${limitMB} MB）`;
     }
     const hdrLines = [];
     for (const k of ['content-type', 'content-length', 'location', 'server', 'date']) {
@@ -742,7 +826,13 @@ const TOOL_DEFS = [
         headers: { type: 'object', description: '可选：请求头键值对' },
         body: { type: 'string', description: '可选：请求体文本' },
         timeout_sec: { type: 'number', description: '超时秒数，默认 30，范围 1-120', default: 30 },
-        max_chars: { type: 'integer', description: '最多返回的正文长度，默认 50000' },
+        max_chars: {
+          type: 'integer',
+          description: '最多返回的正文长度，默认 50000，范围 100-500000（响应体最多读取 10 MB）',
+          default: 50000,
+          minimum: 100,
+          maximum: 500000,
+        },
       },
       required: ['url'],
     },
@@ -814,19 +904,29 @@ function readBody(req, limit) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
     req.on('data', (c) => {
+      if (settled) return;
       size += c.length;
       if (size > limit) {
-        const err = new Error('请求体过大');
+        settled = true;
+        const err = new Error(`请求体过大（上限 ${limit} 字节）`);
         err.statusCode = 413;
         reject(err);
-        req.destroy();
         return;
       }
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', (err) => reject(err));
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -990,7 +1090,14 @@ async function handleHttp(req, res) {
   try {
     raw = await readBody(req, MAX_REQUEST_BYTES);
   } catch (err) {
-    sendJson(res, err.statusCode || 400, { error: 'bad_request', message: String(err.message || err) });
+    const status = err.statusCode || 400;
+    const extra = status === 413 ? { Connection: 'close' } : {};
+    sendJson(
+      res,
+      status,
+      { error: status === 413 ? 'payload_too_large' : 'bad_request', message: String(err.message || err) },
+      extra
+    );
     return;
   }
 
@@ -1037,8 +1144,9 @@ const server = http.createServer((req, res) => {
     }
   });
 });
-// 工具调用可能持续很久（如 timeout_sec=600 的 PowerShell），关闭 Node 默认请求超时
-server.requestTimeout = 0;
+// requestTimeout 只限制“从客户端接收完整请求”的耗时，不影响工具执行时长（长耗时工具可达 600s）；
+// 保留有限值以防慢速请求长期占用连接。
+server.requestTimeout = 120000;
 server.headersTimeout = 60000;
 server.keepAliveTimeout = 65000;
 
@@ -1065,7 +1173,10 @@ async function checkAlreadyRunning() {
     const t = setTimeout(() => ctrl.abort(), 1500);
     try {
       const resp = await fetch(`http://127.0.0.1:${cfg.port}/health`, { signal: ctrl.signal });
-      return resp.ok;
+      if (!resp.ok) return false;
+      const health = await resp.json();
+      // 确认响应来自本插件实例（避免端口被其他返回 200 的服务占用时误判）
+      return Boolean(health && health.status === 'ok' && health.name === SERVER_NAME);
     } finally {
       clearTimeout(t);
     }
@@ -1086,30 +1197,35 @@ function cleanupPid() {
 
 async function main() {
   try {
-    process.chdir(os.homedir());
-  } catch {
-    /* 忽略 */
-  }
-
-  if (await checkAlreadyRunning()) {
-    console.log(`[${new Date().toISOString()}] [INFO] 服务已在运行，本次启动退出`);
-    process.exit(0);
-  }
-
-  server.listen(cfg.port, cfg.host, () => {
     try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      fs.writeFileSync(PID_PATH, String(process.pid), 'utf8');
+      process.chdir(os.homedir());
     } catch {
       /* 忽略 */
     }
-    log(
-      'INFO',
-      `${SERVER_NAME} v${PLUGIN_VERSION} 已启动: http://${cfg.host}:${cfg.port}${cfg.path} ` +
-        `(pid ${process.pid}, token ${cfg.requireToken ? '已启用' : '未启用'})`
-    );
-    console.log(`Codex MCP HTTP plugin listening on http://${cfg.host}:${cfg.port}${cfg.path}`);
-  });
+
+    if (await checkAlreadyRunning()) {
+      console.log(`[${new Date().toISOString()}] [INFO] 服务已在运行，本次启动退出`);
+      process.exit(0);
+    }
+
+    server.listen(cfg.port, cfg.host, () => {
+      try {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        fs.writeFileSync(PID_PATH, String(process.pid), 'utf8');
+      } catch {
+        /* 忽略 */
+      }
+      log(
+        'INFO',
+        `${SERVER_NAME} v${PLUGIN_VERSION} 已启动: http://${cfg.host}:${cfg.port}${cfg.path} ` +
+          `(pid ${process.pid}, token ${cfg.requireToken ? '已启用' : '未启用'})`
+      );
+      console.log(`Codex MCP HTTP plugin listening on http://${cfg.host}:${cfg.port}${cfg.path}`);
+    });
+  } catch (err) {
+    log('ERROR', `启动失败: ${(err && err.stack) || err}`);
+    process.exit(1);
+  }
 }
 
 process.on('exit', cleanupPid);
@@ -1127,9 +1243,11 @@ process.on('SIGHUP', () => {
 });
 process.on('uncaughtException', (err) => {
   log('ERROR', `uncaughtException: ${(err && err.stack) || err}`);
+  process.exit(1);
 });
 process.on('unhandledRejection', (err) => {
   log('ERROR', `unhandledRejection: ${(err && err.stack) || err}`);
+  process.exit(1);
 });
 
 main();

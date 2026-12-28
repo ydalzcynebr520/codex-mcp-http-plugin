@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Codex MCP HTTP 插件 —— 服务管理脚本（查看状态 / 启动 / 停止 / 重启）

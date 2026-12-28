@@ -5,8 +5,8 @@
  * 以及鉴权、错误处理等检查。
  *
  * 用法:
- *   node test-client.mjs
- *   node test-client.mjs --url http://<本机IP>:8765/mcp --token <token>
+ *   node test-client.mjs                                     # 在插件目录内运行（自动读取同目录 config.json）
+ *   node test-client.mjs --url http://<本机IP>:8765/mcp --token <token>   # 任意目录运行
  */
 
 import fs from 'node:fs';
@@ -14,15 +14,27 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
+
+// config.json 可选：不存在时允许完全通过 --url / --token 指定目标
+let cfg = {};
+try {
+  const cfgPath = path.join(__dirname, 'config.json');
+  if (fs.existsSync(cfgPath)) cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
+} catch (err) {
+  console.error(`读取 config.json 失败（将仅使用命令行参数）: ${(err && err.message) || err}`);
+}
 
 function arg(name, fallback) {
   const i = process.argv.indexOf(name);
   return i > 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
 }
 
-const baseUrl = arg('--url', `http://127.0.0.1:${cfg.port}${cfg.path}`);
-const token = arg('--token', cfg.token);
+const baseUrl = arg('--url', `http://127.0.0.1:${cfg.port || 8765}${cfg.path || '/mcp'}`);
+const token = arg('--token', cfg.token || '');
+if (!token) {
+  console.error('缺少访问令牌：请在插件目录内运行（自动读取 config.json），或传入 --url <端点> --token <访问令牌>。');
+  process.exit(64);
+}
 
 let passed = 0;
 let failed = 0;
@@ -139,9 +151,9 @@ let init;
 }
 
 // 7. tools/call get_system_info
+let info = null;
 {
   const r = await rpc('tools/call', { name: 'get_system_info', arguments: {} });
-  let info = null;
   try {
     info = JSON.parse((r.json && r.json.result && r.json.result.content[0] && r.json.result.content[0].text) || '');
   } catch {
@@ -162,21 +174,35 @@ let init;
   check(text.includes('hello-mcp-中文测试') && text.includes('2'), 'run_powershell 中文输出正确', text.slice(0, 200));
 }
 
-// 9. tools/call read_file
+// 9. tools/call write_file / read_file（在服务端用户主目录下创建临时探针，保证对任意目标主机都适用）
+const probeDir = path.join((info && info.homeDir) || '.', `.codex-mcp-selftest-${Date.now()}`);
+const probeFile = path.join(probeDir, 'probe.txt');
 {
-  const r = await rpc('tools/call', {
-    name: 'read_file',
-    arguments: { path: path.join(__dirname, 'server.mjs'), offset: 1, limit: 3 },
+  const w = await rpc('tools/call', {
+    name: 'write_file',
+    arguments: { path: probeFile, content: 'hello-codex-mcp-selftest-中文' },
   });
+  const wRes = w.json && w.json.result;
+  check(!!wRes && wRes.isError !== true, '调用 write_file', w.text.slice(0, 200));
+  const r = await rpc('tools/call', { name: 'read_file', arguments: { path: probeFile, offset: 1, limit: 5 } });
   const text = (r.json && r.json.result && r.json.result.content[0] && r.json.result.content[0].text) || '';
-  check(text.includes('Codex MCP HTTP Plugin'), '调用 read_file', text.slice(0, 120));
+  check(text.includes('hello-codex-mcp-selftest-中文'), '调用 read_file', text.slice(0, 120));
 }
 
-// 10. tools/call list_directory
+// 10. tools/call list_directory（列出探针目录，并清理）
 {
-  const r = await rpc('tools/call', { name: 'list_directory', arguments: { path: __dirname, max_entries: 30 } });
+  const r = await rpc('tools/call', { name: 'list_directory', arguments: { path: probeDir, max_entries: 30 } });
   const text = (r.json && r.json.result && r.json.result.content[0] && r.json.result.content[0].text) || '';
-  check(text.includes('server.mjs'), '调用 list_directory', text.slice(0, 120));
+  check(text.includes('probe.txt'), '调用 list_directory', text.slice(0, 120));
+  try {
+    const esc = probeDir.replace(/'/g, "''");
+    await rpc('tools/call', {
+      name: 'run_powershell',
+      arguments: { command: `Remove-Item -LiteralPath '${esc}' -Recurse -Force -ErrorAction SilentlyContinue` },
+    });
+  } catch {
+    /* 清理失败不影响测试结论 */
+  }
 }
 
 // 11. 未知方法 → -32601
