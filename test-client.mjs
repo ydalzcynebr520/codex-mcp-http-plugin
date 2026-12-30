@@ -82,7 +82,7 @@ try {
   const hRes = await fetch(hUrl);
   const h = await hRes.json();
   check(hRes.status === 200 && h.status === 'ok', '健康检查 GET /health', JSON.stringify(h));
-  check(h.tools === 9, '工具数量为 9', String(h.tools));
+  check(h.tools === 17, '工具数量为 17', String(h.tools));
 } catch (err) {
   check(false, '健康检查 GET /health', String((err && err.message) || err));
 }
@@ -142,8 +142,16 @@ let init;
     'clipboard',
     'http_fetch',
     'open_url',
+    'codex_run_task',
+    'codex_start_task',
+    'codex_task_status',
+    'codex_task_list',
+    'codex_task_cancel',
+    'codex_session_list',
+    'codex_session_history',
+    'codex_cli_status',
   ];
-  check(r.status === 200 && tools.length === expect.length, 'tools/list 返回 9 个工具', `count=${tools.length}`);
+  check(r.status === 200 && tools.length === expect.length, 'tools/list 返回 17 个工具', `count=${tools.length}`);
   for (const name of expect) check(names.includes(name), `工具列表包含 ${name}`);
   check(
     tools.every((t) => t.inputSchema && t.inputSchema.type === 'object' && t.description),
@@ -206,7 +214,46 @@ const probeFile = path.join(probeDir, 'probe.txt');
   }
 }
 
-// 11. 未知方法 → -32601
+// 11. Codex 集成工具（只读/校验类，避免自检时真实消耗模型额度）
+{
+  const r = await rpc('tools/call', { name: 'codex_cli_status', arguments: {} });
+  const result = r.json && r.json.result;
+  const text = (result && result.content[0] && result.content[0].text) || '';
+  let status = null;
+  try { status = JSON.parse(text); } catch { /* 忽略 */ }
+  check(!!result && result.isError !== true && !!status && !!status.codex, '调用 codex_cli_status', text.slice(0, 200));
+  check(!!status && !!status.plugin && status.plugin.version === '1.1.0', 'codex_cli_status 返回插件版本 1.1.0', status && status.plugin ? status.plugin.version : text.slice(0, 120));
+}
+{
+  const r = await rpc('tools/call', { name: 'codex_session_list', arguments: { limit: 3 } });
+  const result = r.json && r.json.result;
+  const text = (result && result.content[0] && result.content[0].text) || '';
+  let data = null;
+  try { data = JSON.parse(text); } catch { /* 忽略 */ }
+  check(!!result && result.isError !== true && !!data && Array.isArray(data.sessions), '调用 codex_session_list', text.slice(0, 160));
+}
+{
+  const r = await rpc('tools/call', { name: 'codex_task_list', arguments: { limit: 3 } });
+  const result = r.json && r.json.result;
+  const text = (result && result.content[0] && result.content[0].text) || '';
+  let data = null;
+  try { data = JSON.parse(text); } catch { /* 忽略 */ }
+  check(!!result && result.isError !== true && !!data && Array.isArray(data.tasks), '调用 codex_task_list', text.slice(0, 160));
+}
+{
+  const r = await rpc('tools/call', { name: 'codex_run_task', arguments: { prompt: '' } });
+  check(!!(r.json && r.json.result && r.json.result.isError === true), 'codex_run_task 缺少 prompt 返回 isError=true');
+}
+{
+  const r = await rpc('tools/call', { name: 'codex_task_status', arguments: { task_id: 'no-such-task' } });
+  check(!!(r.json && r.json.result && r.json.result.isError === true), 'codex_task_status 不存在的任务返回 isError=true');
+}
+{
+  const r = await rpc('tools/call', { name: 'codex_session_history', arguments: { session_id: '00000000-0000-0000-0000-000000000000' } });
+  check(!!(r.json && r.json.result && r.json.result.isError === true), 'codex_session_history 不存在的会话返回 isError=true');
+}
+
+// 12. 未知方法 → -32601
 {
   const r = await rpc('no/such/method', {});
   check(!!(r.json && r.json.error && r.json.error.code === -32601), '未知方法返回 -32601', r.text.slice(0, 120));
