@@ -21,7 +21,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const PLUGIN_VERSION = '1.0.1';
+const PLUGIN_VERSION = '1.1.0';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CONFIG_PATH = path.join(__dirname, 'config.json');
@@ -30,6 +30,8 @@ const LOG_DIR = path.join(__dirname, 'logs');
 const LOG_PATH = path.join(LOG_DIR, 'server.log');
 const PID_PATH = path.join(DATA_DIR, 'server.pid');
 const SHOTS_DIR = path.join(__dirname, 'screenshots');
+const CODEX_TASKS_DIR = path.join(DATA_DIR, 'codex-tasks');
+const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
@@ -200,12 +202,14 @@ function killProcessTree(pid) {
 function runProcess(exe, args, options = {}) {
   return new Promise((resolve) => {
     let child;
+    const hasStdin = options.stdin !== undefined && options.stdin !== null;
     try {
       child = spawn(exe, args, {
         cwd: options.cwd || os.homedir(),
         env: options.env || process.env,
         windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsVerbatimArguments: !!options.verbatimArgs,
+        stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
     } catch (err) {
       resolve({
@@ -219,6 +223,15 @@ function runProcess(exe, args, options = {}) {
       return;
     }
 
+    if (hasStdin && child.stdin) {
+      child.stdin.on('error', () => {});
+      try {
+        child.stdin.end(options.stdin);
+      } catch {
+        /* 子进程提前退出时忽略 */
+      }
+    }
+
     const MAX_CAPTURE = 4 * 1024 * 1024;
     const outChunks = [];
     const errChunks = [];
@@ -229,11 +242,12 @@ function runProcess(exe, args, options = {}) {
     let timedOut = false;
     let settled = false;
 
-    const timer = setTimeout(() => {
+    const timeoutMs = options.timeoutMs === 0 ? 0 : (options.timeoutMs || 60000);
+    const timer = timeoutMs > 0 ? setTimeout(() => {
       timedOut = true;
       killProcessTree(child.pid);
-    }, options.timeoutMs || 60000);
-    if (typeof timer.unref === 'function') timer.unref();
+    }, timeoutMs) : null;
+    if (timer && typeof timer.unref === 'function') timer.unref();
 
     child.stdout.on('data', (chunk) => {
       if (outLen < MAX_CAPTURE) {
@@ -256,16 +270,20 @@ function runProcess(exe, args, options = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      let decoder;
-      try {
-        decoder = new TextDecoder(options.encoding || 'utf-8');
-      } catch {
-        decoder = new TextDecoder('utf-8');
-      }
+      const decode = (buf) => {
+        if (options.encoding) {
+          try { return new TextDecoder(options.encoding).decode(buf); } catch { /* fall through */ }
+        }
+        try {
+          return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+        } catch {
+          try { return new TextDecoder('gbk').decode(buf); } catch { return new TextDecoder('utf-8').decode(buf); }
+        }
+      };
       resolve({
         code,
-        stdout: decoder.decode(Buffer.concat(outChunks)),
-        stderr: decoder.decode(Buffer.concat(errChunks)),
+        stdout: decode(Buffer.concat(outChunks)),
+        stderr: decode(Buffer.concat(errChunks)),
         timedOut,
         stdoutTruncated: outTruncated,
         stderrTruncated: errTruncated,
@@ -308,6 +326,1023 @@ function findPwsh() {
     if (c && fs.existsSync(c)) return c;
   }
   return 'pwsh.exe';
+}
+
+// ---------------------------------------------------------------------------
+// Codex CLI 集成（任务、会话与状态）
+// ---------------------------------------------------------------------------
+
+const CODEX_SESSIONS_DIR = path.join(CODEX_HOME, 'sessions');
+const CODEX_ARCHIVED_SESSIONS_DIR = path.join(CODEX_HOME, 'archived_sessions');
+const CODEX_SESSION_INDEX_PATH = path.join(CODEX_HOME, 'session_index.jsonl');
+const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+
+let cachedCodexInfo = null;
+
+function isExecutableFile(p) {
+  try {
+    return !!p && fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function atomicWriteJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8');
+  try {
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try {
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+      fs.renameSync(tmp, file);
+    } catch {
+      try { fs.unlinkSync(tmp); } catch { /* 忽略 */ }
+      throw err;
+    }
+  }
+}
+
+function quoteCmdArg(s) {
+  s = String(s);
+  if (!/[\s"&|<>^()%!]/.test(s)) return s;
+  return '"' + s.replace(/"/g, '\\"') + '"';
+}
+
+async function findCodexExe(force = false) {
+  if (!force && cachedCodexInfo && isExecutableFile(cachedCodexInfo.exe)) return cachedCodexInfo;
+
+  const candidates = [];
+  const add = (p, source) => {
+    if (p && typeof p === 'string') candidates.push({ exe: p.trim(), source });
+  };
+
+  add(process.env.CODEX_EXE, 'env:CODEX_EXE');
+  add(process.env.CODEX_CLI_PATH, 'env:CODEX_CLI_PATH');
+  if (typeof cfg !== 'undefined' && cfg && cfg.codexExe) {
+    try { add(expandPath(cfg.codexExe), 'config.json:codexExe'); } catch { /* 忽略无效配置路径 */ }
+  }
+
+  try {
+    const whereCmd = process.platform === 'win32' ? 'where.exe' : 'which';
+    const whereArgs = process.platform === 'win32' ? ['codex'] : ['codex'];
+    const r = await runProcess(whereCmd, whereArgs, { timeoutMs: 5000 });
+    if (r.code === 0) {
+      for (const line of r.stdout.split(/\r?\n/)) {
+        const p = line.trim();
+        if (p) add(p, 'PATH');
+      }
+    }
+  } catch { /* 忽略 */ }
+
+  if (process.platform === 'win32') {
+    const psScript = [
+      "$ErrorActionPreference='SilentlyContinue';",
+      "$pkg = Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object Version -Descending | Select-Object -First 1;",
+      "if ($pkg) {",
+      "  $candidates = @(",
+      "    (Join-Path $pkg.InstallLocation 'app\\resources\\codex.exe'),",
+      "    (Join-Path $pkg.InstallLocation 'app\\codex.exe')",
+      "  );",
+      "  foreach ($c in $candidates) { if (Test-Path -LiteralPath $c) { [Console]::Out.Write($c); break } }",
+      "}",
+    ].join(' ');
+    try {
+      const r = await runPowerShellScript(psScript, { timeoutMs: 12000 });
+      const p = r.stdout.trim();
+      if (p) add(p, 'WindowsApps:OpenAI.Codex');
+    } catch { /* 忽略 */ }
+
+    if (process.env.APPDATA) add(path.join(process.env.APPDATA, 'npm', 'codex.cmd'), 'npm');
+    if (process.env.LOCALAPPDATA) {
+      add(path.join(process.env.LOCALAPPDATA, 'Programs', 'codex', 'codex.exe'), 'local-install');
+      add(path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'codex.exe'), 'WindowsApps');
+    }
+  } else {
+    for (const p of ['/usr/local/bin/codex', '/usr/bin/codex', '/opt/homebrew/bin/codex']) add(p, 'common-path');
+  }
+
+  for (const c of candidates) {
+    if (isExecutableFile(c.exe)) {
+      cachedCodexInfo = c;
+      return c;
+    }
+  }
+
+  throw new Error(
+    '未找到 Codex CLI 可执行文件。请确认已安装 Codex Desktop/CLI，或在 config.json 设置 "codexExe" 或环境变量 CODEX_EXE。'
+  );
+}
+
+async function runCodexCli(args, options = {}) {
+  const info = await findCodexExe();
+  let exe = info.exe;
+  let finalArgs = args;
+  let verbatimArgs = false;
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe)) {
+    exe = CMD_EXE;
+    const cmdLine = [info.exe, ...args].map(quoteCmdArg).join(' ');
+    finalArgs = ['/d', '/s', '/c', `"${cmdLine}"`];
+    verbatimArgs = true;
+  }
+  return runProcess(exe, finalArgs, {
+    cwd: options.cwd || os.homedir(),
+    env: options.env || process.env,
+    timeoutMs: options.timeoutMs ?? 120000,
+    stdin: options.stdin,
+    verbatimArgs,
+  });
+}
+
+function validateTaskId(taskId) {
+  const id = String(taskId || '').trim();
+  if (!/^[A-Za-z0-9._-]{3,128}$/.test(id)) throw new Error('无效的 task_id');
+  return id;
+}
+
+function taskMetaPath(taskId) {
+  return path.join(CODEX_TASKS_DIR, `${validateTaskId(taskId)}.json`);
+}
+
+function taskLogPath(meta) {
+  return path.join(CODEX_TASKS_DIR, meta.log_file || `${meta.task_id}.jsonl`);
+}
+
+function normalizeTaskRequest(args, opts = {}) {
+  const forBackground = !!opts.forBackground;
+  const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+  if (!prompt) throw new Error('缺少 prompt（要交给 Codex 执行的任务说明）');
+  if (prompt.length > 500000) throw new Error('prompt 过长（最多 500000 字符）');
+
+  let sessionId = '';
+  if (args.session_id !== undefined && args.session_id !== null && String(args.session_id).trim() !== '') {
+    sessionId = String(args.session_id).trim();
+    if (sessionId.length > 200 || sessionId.startsWith('-') || /[\r\n\0]/.test(sessionId)) {
+      throw new Error('无效的 session_id');
+    }
+  }
+
+  let cwd = '';
+  if (args.cwd !== undefined && args.cwd !== null && String(args.cwd).trim() !== '') {
+    cwd = expandPath(String(args.cwd));
+    let st;
+    try { st = fs.statSync(cwd); } catch { throw new Error(`cwd 不存在: ${cwd}`); }
+    if (!st.isDirectory()) throw new Error(`cwd 不是目录: ${cwd}`);
+  } else if (sessionId) {
+    try {
+      const resolvedId = resolveSessionId(sessionId);
+      const meta = readSessionMetaFromFile(findSessionFile(resolvedId));
+      if (meta && meta.cwd) cwd = meta.cwd;
+    } catch { /* 忽略：无法定位旧会话目录时使用默认目录 */ }
+  }
+  if (!cwd) cwd = os.homedir();
+
+  const model = args.model ? String(args.model).trim() : '';
+  if (model && (model.length > 200 || model.startsWith('-') || /[\r\n\0]/.test(model))) throw new Error('无效的 model');
+
+  const effort = args.effort ? String(args.effort).trim() : '';
+  if (effort && (effort.length > 40 || effort.startsWith('-') || /[\r\n\0]/.test(effort))) throw new Error('无效的 effort');
+
+  const sandbox = args.sandbox ? String(args.sandbox).trim() : '';
+  if (sandbox && !SANDBOX_MODES.has(sandbox)) {
+    throw new Error(`无效的 sandbox: ${sandbox}（可选 read-only / workspace-write / danger-full-access）`);
+  }
+
+  const defaultTimeout = forBackground ? 1800 : 180;
+  const maxTimeout = forBackground ? 86400 : 600;
+  const rawTimeout = Number(args.timeout_sec);
+  const timeoutSec = clamp(Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : defaultTimeout, 1, maxTimeout);
+
+  return {
+    prompt,
+    cwd,
+    model,
+    effort,
+    sandbox,
+    timeoutSec,
+    sessionId,
+    skipGit: args.skip_git_repo_check !== false,
+    fullAuto: args.full_auto === true,
+  };
+}
+
+function buildCodexExecArgs(req, outputLastPath = '') {
+  const args = req.sessionId ? ['exec', 'resume', '--json'] : ['exec', '--json'];
+  if (req.skipGit) args.push('--skip-git-repo-check');
+  if (req.model) args.push('--model', req.model);
+  if (!req.sessionId) {
+    args.push('-C', req.cwd);
+    if (req.sandbox) args.push('-s', req.sandbox);
+  }
+  if (req.effort) args.push('--effort', req.effort);
+  if (req.fullAuto) args.push('--dangerously-bypass-approvals-and-sandbox');
+  if (outputLastPath) args.push('-o', outputLastPath);
+  if (req.sessionId) args.push(req.sessionId);
+  return args;
+}
+
+function parseCodexJsonl(text) {
+  const out = {
+    thread_id: null,
+    final_message: '',
+    messages: [],
+    usage: null,
+    completed: false,
+    failed: false,
+    errors: [],
+    event_count: 0,
+    command_count: 0,
+  };
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('{')) continue;
+    let evt;
+    try { evt = JSON.parse(line); } catch { continue; }
+    out.event_count++;
+    if (evt.type === 'thread.started' && evt.thread_id) {
+      out.thread_id = String(evt.thread_id);
+    } else if (evt.type === 'item.completed' && evt.item) {
+      const item = evt.item;
+      if (item.type === 'agent_message') {
+        const msg = String(item.text || '').trim();
+        if (msg) {
+          out.messages.push(msg);
+          if (out.messages.length > 50) out.messages.shift();
+          out.final_message = msg;
+        }
+      } else if (item.type === 'command_execution') {
+        out.command_count++;
+      } else if (item.type === 'error') {
+        out.failed = true;
+        out.errors.push(String(item.message || item.text || 'Codex item error'));
+      }
+    } else if (evt.type === 'turn.completed') {
+      out.completed = true;
+      if (evt.usage) out.usage = evt.usage;
+    } else if (evt.type === 'turn.failed') {
+      out.failed = true;
+      const err = evt.error;
+      out.errors.push(String((err && (err.message || err)) || 'turn.failed'));
+    } else if (evt.type === 'error') {
+      out.failed = true;
+      out.errors.push(String(evt.message || evt.error || JSON.stringify(evt)));
+    }
+  }
+  return out;
+}
+
+function readLogFileSummary(logPath) {
+  let text = '';
+  try {
+    const st = fs.statSync(logPath);
+    if (st.size <= 2 * 1024 * 1024) {
+      text = fs.readFileSync(logPath, 'utf8');
+    } else {
+      const fd = fs.openSync(logPath, 'r');
+      try {
+        const head = Buffer.alloc(128 * 1024);
+        const n1 = fs.readSync(fd, head, 0, head.length, 0);
+        const tail = Buffer.alloc(1024 * 1024);
+        const n2 = fs.readSync(fd, tail, 0, tail.length, Math.max(0, st.size - tail.length));
+        text = head.subarray(0, n1).toString('utf8') + '\n' + tail.subarray(0, n2).toString('utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } catch {
+    return parseCodexJsonl('');
+  }
+  return parseCodexJsonl(text);
+}
+
+function readFileTail(file, maxChars) {
+  const limit = clamp(Number(maxChars) || 4000, 0, 50000);
+  if (limit <= 0) return '';
+  try {
+    const st = fs.statSync(file);
+    const bytes = Math.min(st.size, limit * 4 + 4096);
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(bytes);
+      const n = fs.readSync(fd, buf, 0, bytes, Math.max(0, st.size - bytes));
+      let s = buf.subarray(0, n).toString('utf8');
+      if (st.size > bytes) s = '…（仅显示日志末尾）\n' + s;
+      return s.length > limit ? s.slice(-limit) : s;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return '';
+  }
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === 'EPERM';
+  }
+}
+
+async function killProcessTreeAsync(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return { code: 0, stdout: '', stderr: '' };
+  if (process.platform === 'win32') {
+    return runProcess('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { timeoutMs: 10000 });
+  }
+  try { process.kill(-pid, 'SIGTERM'); } catch { try { process.kill(pid, 'SIGTERM'); } catch { /* 已退出 */ } }
+  await sleep(500);
+  if (pidAlive(pid)) {
+    try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch { /* 已退出 */ } }
+  }
+  return { code: 0, stdout: '', stderr: '' };
+}
+
+function loadTaskMeta(taskId) {
+  const p = taskMetaPath(taskId);
+  if (!fs.existsSync(p)) throw new Error(`任务不存在: ${taskId}`);
+  return JSON.parse(fs.readFileSync(p, 'utf8'));
+}
+
+function listTaskMetas() {
+  fs.mkdirSync(CODEX_TASKS_DIR, { recursive: true });
+  const out = [];
+  for (const ent of fs.readdirSync(CODEX_TASKS_DIR, { withFileTypes: true })) {
+    if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+    try {
+      const m = JSON.parse(fs.readFileSync(path.join(CODEX_TASKS_DIR, ent.name), 'utf8'));
+      if (m && m.task_id) out.push(m);
+    } catch { /* 忽略损坏的任务元数据 */ }
+  }
+  return out;
+}
+
+async function refreshTaskMeta(meta) {
+  if (!meta || meta.status !== 'running') return meta;
+
+  let changed = false;
+  const logPath = taskLogPath(meta);
+  const parsed = readLogFileSummary(logPath);
+  if (parsed.thread_id && meta.thread_id !== parsed.thread_id) {
+    meta.thread_id = parsed.thread_id;
+    changed = true;
+  }
+
+  const now = Date.now();
+  const createdAt = Date.parse(meta.created_at || '');
+  const elapsedMs = Number.isFinite(createdAt) ? now - createdAt : 0;
+  const deadlineMs = Number(meta.timeout_sec || 0) * 1000;
+  const timedOut = deadlineMs > 0 && elapsedMs > deadlineMs;
+
+  if (meta.cancelled) {
+    meta.status = 'cancelled';
+    meta.finished_at = meta.finished_at || new Date().toISOString();
+    meta.updated_at = meta.finished_at;
+    changed = true;
+  } else if (parsed.completed) {
+    meta.status = 'completed';
+    meta.exit_code = 0;
+    meta.finished_at = new Date().toISOString();
+    meta.updated_at = meta.finished_at;
+    changed = true;
+  } else if (timedOut && pidAlive(meta.pid)) {
+    try { await killProcessTreeAsync(meta.pid); } catch { /* 忽略 */ }
+    meta.status = 'timed_out';
+    meta.finished_at = new Date().toISOString();
+    meta.updated_at = meta.finished_at;
+    meta.error = `任务超过 ${meta.timeout_sec}s 超时限制，已终止`;
+    changed = true;
+  } else if (!pidAlive(meta.pid)) {
+    meta.status = 'failed';
+    meta.finished_at = new Date().toISOString();
+    meta.updated_at = meta.finished_at;
+    const lastErr = parsed.errors.length ? parsed.errors[parsed.errors.length - 1] : null;
+    meta.error = lastErr || 'Codex 进程已退出，但未记录 turn.completed 完成事件';
+    changed = true;
+  }
+
+  if (changed) {
+    try { atomicWriteJson(taskMetaPath(meta.task_id), meta); } catch { /* 忽略持久化失败 */ }
+  }
+  return meta;
+}
+
+function readTaskLastMessage(meta) {
+  try {
+    if (meta && meta.last_file) {
+      return fs.readFileSync(path.join(CODEX_TASKS_DIR, meta.last_file), 'utf8').trim();
+    }
+  } catch { /* 忽略 */ }
+  return '';
+}
+
+function buildTaskSummary(meta, parsed) {
+  const createdAt = Date.parse(meta.created_at || '');
+  const endAt = Date.parse(meta.finished_at || '') || Date.now();
+  return {
+    task_id: meta.task_id,
+    status: meta.status,
+    session_id: parsed.thread_id || meta.thread_id || meta.resume_session_id || null,
+    pid: meta.pid ?? null,
+    pid_alive: pidAlive(meta.pid),
+    cwd: meta.cwd || null,
+    model: meta.model || null,
+    resume_session_id: meta.resume_session_id || null,
+    created_at: meta.created_at || null,
+    updated_at: meta.updated_at || null,
+    finished_at: meta.finished_at || null,
+    elapsed_sec: Number.isFinite(createdAt) ? Math.round(((meta.status === 'running' ? Date.now() : endAt) - createdAt) / 100) / 10 : null,
+    timeout_sec: meta.timeout_sec ?? null,
+    prompt_preview: meta.prompt_preview || '',
+    usage: parsed.usage || null,
+    final_message: parsed.final_message || readTaskLastMessage(meta) || '',
+    errors: parsed.errors.slice(-5),
+    command_count: parsed.command_count,
+    log_file: meta.log_file || null,
+  };
+}
+
+async function toolCodexRunTask(args) {
+  const req = normalizeTaskRequest(args, { forBackground: false });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-mcp-run-'));
+  const outputLastPath = path.join(tmpDir, 'last-message.txt');
+  const cliArgs = buildCodexExecArgs(req, outputLastPath);
+  const started = Date.now();
+  let r;
+  let lastFromFile = '';
+  try {
+    r = await runCodexCli(cliArgs, {
+      cwd: req.cwd,
+      stdin: req.prompt,
+      timeoutMs: Math.round(req.timeoutSec * 1000),
+    });
+    try {
+      if (fs.existsSync(outputLastPath)) lastFromFile = fs.readFileSync(outputLastPath, 'utf8').trim();
+    } catch { /* 忽略 */ }
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* 忽略 */ }
+  }
+
+  const parsed = parseCodexJsonl(r.stdout);
+  if (!parsed.final_message && lastFromFile) parsed.final_message = lastFromFile;
+  const errors = [...parsed.errors];
+  if (r.timedOut) errors.push(`任务在 ${req.timeoutSec}s 后超时并已终止`);
+  if (r.stderr && r.code !== 0 && !errors.length) {
+    const tail = r.stderr.trim().slice(-1200);
+    if (tail) errors.push(tail);
+  }
+  const ok = r.code === 0 && !r.timedOut && !parsed.failed;
+  const summary = {
+    ok,
+    status: r.timedOut ? 'timed_out' : (ok ? 'completed' : 'failed'),
+    exit_code: r.code,
+    session_id: parsed.thread_id || req.sessionId || null,
+    cwd: req.cwd,
+    model: req.model || null,
+    resume_session_id: req.sessionId || null,
+    elapsed_ms: Date.now() - started,
+    usage: parsed.usage,
+    command_count: parsed.command_count,
+    final_message: parsed.final_message,
+    errors: errors.slice(-5),
+    stdout_truncated: r.stdoutTruncated,
+    stderr_truncated: r.stderrTruncated,
+  };
+  if (req.sandbox && !req.sessionId) summary.sandbox = req.sandbox;
+  if (req.sandbox && req.sessionId) {
+    summary.note = 'codex exec resume 不支持 sandbox 参数，已沿用会话设置；如需更改沙箱请新建会话或使用 full_auto。';
+  }
+  return textResult(truncate(JSON.stringify(summary, null, 2)), !ok);
+}
+
+async function waitForThreadId(logPath, timeoutMs = 2500) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const parsed = readLogFileSummary(logPath);
+    if (parsed.thread_id) return parsed.thread_id;
+    await sleep(150);
+  }
+  return null;
+}
+
+async function toolCodexStartTask(args) {
+  const req = normalizeTaskRequest(args, { forBackground: true });
+  const info = await findCodexExe();
+  fs.mkdirSync(CODEX_TASKS_DIR, { recursive: true });
+
+  const taskId = `ctask_${timestampForFile().replace(/[-]/g, '')}_${crypto.randomBytes(3).toString('hex')}`;
+  const logFile = `${taskId}.jsonl`;
+  const lastFile = `${taskId}.last.txt`;
+  const logPath = path.join(CODEX_TASKS_DIR, logFile);
+  const lastPath = path.join(CODEX_TASKS_DIR, lastFile);
+  const metaPath = taskMetaPath(taskId);
+  const nowIso = new Date().toISOString();
+  const cliArgs = buildCodexExecArgs(req, lastPath);
+
+  let exe = info.exe;
+  let finalArgs = cliArgs;
+  let verbatimArgs = false;
+  let promptFile = null;
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe)) {
+    promptFile = path.join(CODEX_TASKS_DIR, `${taskId}.prompt.txt`);
+    fs.writeFileSync(promptFile, req.prompt, 'utf8');
+    const cmdLine = [info.exe, ...cliArgs].map(quoteCmdArg).join(' ');
+    exe = CMD_EXE;
+    finalArgs = ['/d', '/s', '/c', `"${cmdLine} < "${promptFile}""`];
+    verbatimArgs = true;
+  }
+
+  const meta = {
+    task_id: taskId,
+    status: 'running',
+    pid: null,
+    thread_id: req.sessionId || null,
+    created_at: nowIso,
+    updated_at: nowIso,
+    finished_at: null,
+    cwd: req.cwd,
+    model: req.model || null,
+    sandbox: req.sessionId ? null : (req.sandbox || null),
+    effort: req.effort || null,
+    resume_session_id: req.sessionId || null,
+    full_auto: req.fullAuto,
+    timeout_sec: req.timeoutSec,
+    prompt_preview: req.prompt.replace(/\s+/g, ' ').slice(0, 200),
+    log_file: logFile,
+    last_file: lastFile,
+    exit_code: null,
+    cancelled: false,
+  };
+
+  let child;
+  let spawnErr = null;
+  let fd = null;
+  try {
+    fd = fs.openSync(logPath, 'a');
+    child = spawn(exe, finalArgs, {
+      cwd: req.cwd,
+      env: process.env,
+      detached: !verbatimArgs,
+      windowsHide: true,
+      windowsVerbatimArguments: verbatimArgs,
+      stdio: [promptFile ? 'ignore' : 'pipe', fd, fd],
+    });
+    child.on('error', (err) => {
+      spawnErr = err;
+      meta.status = 'failed';
+      meta.error = String((err && err.message) || err);
+      meta.updated_at = new Date().toISOString();
+      meta.finished_at = meta.updated_at;
+      try { atomicWriteJson(metaPath, meta); } catch { /* 忽略 */ }
+    });
+  } catch (err) {
+    spawnErr = err;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* 忽略 */ }
+    }
+  }
+
+  if (!child || spawnErr) {
+    meta.status = 'failed';
+    meta.error = String((spawnErr && spawnErr.message) || spawnErr || '无法启动 Codex 进程');
+    meta.updated_at = new Date().toISOString();
+    meta.finished_at = meta.updated_at;
+    atomicWriteJson(metaPath, meta);
+    return textResult(JSON.stringify({ ok: false, task_id: taskId, error: meta.error }, null, 2), true);
+  }
+
+  meta.pid = Number.isInteger(child.pid) ? child.pid : null;
+  if (!promptFile && child.stdin) {
+    child.stdin.on('error', () => {});
+    try { child.stdin.end(req.prompt); } catch { /* 忽略 */ }
+  }
+  child.unref();
+  atomicWriteJson(metaPath, meta);
+
+  await sleep(120);
+  if (spawnErr || !meta.pid) {
+    await refreshTaskMeta(meta);
+    return textResult(JSON.stringify({ ok: false, task_id: taskId, error: meta.error || 'Codex 进程启动失败', log_file: path.relative(__dirname, logPath) }, null, 2), true);
+  }
+
+  if (!req.sessionId) {
+    const threadId = await waitForThreadId(logPath, 2500);
+    if (threadId) {
+      meta.thread_id = threadId;
+      meta.updated_at = new Date().toISOString();
+      try { atomicWriteJson(metaPath, meta); } catch { /* 忽略 */ }
+    }
+  }
+
+  return textResult(JSON.stringify({
+    ok: true,
+    task_id: taskId,
+    status: meta.status,
+    pid: meta.pid,
+    session_id: meta.thread_id || null,
+    cwd: req.cwd,
+    model: req.model || null,
+    timeout_sec: req.timeoutSec,
+    log_file: path.relative(__dirname, logPath),
+    message: '后台任务已创建，请使用 codex_task_status 查看进度；用 codex_task_cancel 取消。',
+  }, null, 2));
+}
+
+async function toolCodexTaskStatus(args) {
+  const taskId = validateTaskId(args.task_id);
+  const meta = loadTaskMeta(taskId);
+  await refreshTaskMeta(meta);
+  const parsed = readLogFileSummary(taskLogPath(meta));
+  const summary = buildTaskSummary(meta, parsed);
+  const tailChars = args.tail_chars === undefined ? 4000 : clamp(Number(args.tail_chars) || 0, 0, 50000);
+  summary.log_tail = readFileTail(taskLogPath(meta), tailChars);
+  if (meta.error) summary.error = meta.error;
+  return textResult(truncate(JSON.stringify(summary, null, 2)));
+}
+
+async function toolCodexTaskList(args) {
+  const limit = clamp(Number(args.limit) || 20, 1, 100);
+  const statusFilter = args.status ? String(args.status).trim() : '';
+  const all = listTaskMetas();
+  for (const meta of all) {
+    if (meta.status === 'running') {
+      try { await refreshTaskMeta(meta); } catch { /* 忽略单个任务刷新失败 */ }
+    }
+  }
+  all.sort((a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0));
+  const filtered = statusFilter ? all.filter((m) => m.status === statusFilter) : all;
+  const tasks = filtered.slice(0, limit).map((m) => ({
+    task_id: m.task_id,
+    status: m.status,
+    session_id: m.thread_id || m.resume_session_id || null,
+    pid: m.pid ?? null,
+    pid_alive: pidAlive(m.pid),
+    cwd: m.cwd || null,
+    model: m.model || null,
+    created_at: m.created_at || null,
+    updated_at: m.updated_at || null,
+    finished_at: m.finished_at || null,
+    prompt_preview: m.prompt_preview || '',
+    error: m.error || null,
+  }));
+  const counts = {};
+  for (const m of all) counts[m.status] = (counts[m.status] || 0) + 1;
+  return textResult(truncate(JSON.stringify({ total: all.length, matched: filtered.length, counts, tasks }, null, 2)));
+}
+
+async function toolCodexTaskCancel(args) {
+  const taskId = validateTaskId(args.task_id);
+  const meta = loadTaskMeta(taskId);
+  const wasRunning = meta.status === 'running';
+  if (wasRunning) {
+    if (pidAlive(meta.pid)) {
+      await killProcessTreeAsync(meta.pid);
+    }
+    meta.cancelled = true;
+    meta.status = 'cancelled';
+    meta.updated_at = new Date().toISOString();
+    meta.finished_at = meta.updated_at;
+    atomicWriteJson(taskMetaPath(taskId), meta);
+  }
+  const parsed = readLogFileSummary(taskLogPath(meta));
+  const summary = buildTaskSummary(meta, parsed);
+  summary.ok = true;
+  summary.was_running = wasRunning;
+  summary.cancelled = meta.status === 'cancelled';
+  summary.message = wasRunning ? '已发送终止请求并标记任务为 cancelled。' : `任务状态为 ${meta.status}，无需取消。`;
+  return textResult(truncate(JSON.stringify(summary, null, 2)));
+}
+
+function walkJsonlFiles(dir, out = []) {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  for (const ent of entries) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) walkJsonlFiles(full, out);
+    else if (ent.isFile() && ent.name.endsWith('.jsonl')) out.push(full);
+  }
+  return out;
+}
+
+function sessionIdFromFileName(file) {
+  const m = path.basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+function readFileHead(file, maxBytes = 96 * 1024) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    const n = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, n).toString('utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readSessionIndexMap() {
+  const map = new Map();
+  let raw = '';
+  try { raw = fs.readFileSync(CODEX_SESSION_INDEX_PATH, 'utf8'); } catch { return map; }
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const o = JSON.parse(line);
+      if (!o || !o.id) continue;
+      const prev = map.get(String(o.id).toLowerCase());
+      const updated = o.updated_at || null;
+      if (!prev || String(updated || '') >= String(prev.updated_at || '')) {
+        map.set(String(o.id).toLowerCase(), {
+          id: String(o.id).toLowerCase(),
+          thread_name: o.thread_name || '',
+          updated_at: updated,
+        });
+      }
+    } catch { /* 忽略坏行 */ }
+  }
+  return map;
+}
+
+function buildSessionFileIndex() {
+  const index = new Map();
+  const addDir = (dir, archived) => {
+    for (const file of walkJsonlFiles(dir)) {
+      const id = sessionIdFromFileName(file);
+      if (!id) continue;
+      const existing = index.get(id);
+      if (!existing || (existing.archived && !archived)) {
+        let mtime = null;
+        try { mtime = fs.statSync(file).mtime.toISOString(); } catch { /* 忽略 */ }
+        index.set(id, { file, archived, mtime });
+      }
+    }
+  };
+  addDir(CODEX_SESSIONS_DIR, false);
+  addDir(CODEX_ARCHIVED_SESSIONS_DIR, true);
+  return index;
+}
+
+function readSessionMetaFromFile(file) {
+  let head = '';
+  try { head = readFileHead(file, 128 * 1024); } catch { return {}; }
+  const result = {
+    id: sessionIdFromFileName(file),
+    cwd: null,
+    model: null,
+    source: null,
+    originator: null,
+    provider: null,
+    cli_version: null,
+    title: null,
+  };
+  let foundMeta = false;
+  for (const line of head.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let o;
+    try { o = JSON.parse(trimmed); } catch { continue; }
+    if (o.type === 'session_meta' && o.payload) {
+      foundMeta = true;
+      const p = o.payload;
+      result.id = String(p.id || p.session_id || result.id || '').toLowerCase() || result.id;
+      result.cwd = p.cwd || result.cwd;
+      result.source = p.source || result.source;
+      result.originator = p.originator || result.originator;
+      result.provider = p.model_provider || result.provider;
+      result.cli_version = p.cli_version || result.cli_version;
+    } else if (o.type === 'turn_context' && o.payload) {
+      if (o.payload.model) result.model = o.payload.model;
+      if (!result.cwd && o.payload.cwd) result.cwd = o.payload.cwd;
+    } else if (!result.title && o.type === 'response_item' && o.payload && o.payload.type === 'message' && o.payload.role === 'user') {
+      const text = (o.payload.content || [])
+        .filter((c) => c && (c.type === 'input_text' || c.type === 'output_text'))
+        .map((c) => c.text || '')
+        .join('\n')
+        .trim();
+      if (text && !text.startsWith('<') && !text.startsWith('# AGENTS.md')) {
+        result.title = text.replace(/\s+/g, ' ').slice(0, 100);
+      }
+    }
+    if (foundMeta && result.model && result.title) break;
+    if (foundMeta && result.model && !result.title && head.indexOf('response_item') === -1) break;
+  }
+  return result;
+}
+
+function resolveSessionId(input) {
+  const s = String(input || '').trim();
+  if (!s) throw new Error('缺少 session_id');
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return s.toLowerCase();
+  const idx = readSessionIndexMap();
+  for (const entry of idx.values()) {
+    if (entry.thread_name === s) return entry.id;
+  }
+  return s;
+}
+
+function findSessionFile(input, opts = {}) {
+  const id = opts.anyName === false ? String(input).toLowerCase() : resolveSessionId(input);
+  const index = buildSessionFileIndex();
+  const found = index.get(id);
+  if (!found) throw new Error(`会话不存在或尚未保存 rollout 文件: ${input}`);
+  return found.file;
+}
+
+function getSessionMetaById(input) {
+  const file = findSessionFile(input);
+  const meta = readSessionMetaFromFile(file);
+  const idx = readSessionIndexMap().get(String(meta.id || '').toLowerCase());
+  return {
+    ...meta,
+    id: meta.id || resolveSessionId(input),
+    thread_name: idx ? idx.thread_name : null,
+    updated_at: idx ? idx.updated_at : null,
+    file,
+  };
+}
+
+async function toolCodexSessionList(args) {
+  const limit = clamp(Number(args.limit) || 20, 1, 100);
+  const query = args.query ? String(args.query).trim().toLowerCase() : '';
+  let cwdFilter = '';
+  if (args.cwd) {
+    const resolved = expandPath(String(args.cwd));
+    cwdFilter = resolved.toLowerCase();
+  }
+
+  const indexMap = readSessionIndexMap();
+  const fileIndex = buildSessionFileIndex();
+  const ids = new Set([...indexMap.keys(), ...fileIndex.keys()]);
+  const rows = [];
+  for (const id of ids) {
+    const fi = fileIndex.get(id);
+    if (!fi) continue;
+    const meta = readSessionMetaFromFile(fi.file);
+    const idx = indexMap.get(id);
+    const updated = (idx && idx.updated_at) || fi.mtime;
+    const title = (idx && idx.thread_name) || meta.title || '';
+    rows.push({
+      id,
+      thread_name: title,
+      updated_at: updated,
+      cwd: meta.cwd || null,
+      model: meta.model || null,
+      source: meta.source || null,
+      originator: meta.originator || null,
+      provider: meta.provider || null,
+      cli_version: meta.cli_version || null,
+      archived: !!fi.archived,
+      rollout_file: fi.file,
+    });
+  }
+
+  rows.sort((a, b) => (Date.parse(b.updated_at || '') || 0) - (Date.parse(a.updated_at || '') || 0));
+  const filtered = rows.filter((r) => {
+    if (cwdFilter && String(r.cwd || '').toLowerCase() !== cwdFilter) return false;
+    if (query) {
+      const hay = `${r.thread_name} ${r.id} ${r.cwd || ''} ${r.model || ''} ${r.source || ''}`.toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    return true;
+  });
+
+  return textResult(truncate(JSON.stringify({
+    total_sessions: rows.length,
+    matched: filtered.length,
+    sessions: filtered.slice(0, limit),
+  }, null, 2)));
+}
+
+async function toolCodexSessionHistory(args) {
+  const input = String(args.session_id || '').trim();
+  if (!input) throw new Error('缺少 session_id');
+  const file = findSessionFile(input);
+  const meta = readSessionMetaFromFile(file);
+  const id = String(meta.id || resolveSessionId(input)).toLowerCase();
+  const limit = clamp(Number(args.limit) || 20, 1, 100);
+  const idx = readSessionIndexMap().get(id);
+
+  let text = '';
+  const st = fs.statSync(file);
+  const MAX_HISTORY_BYTES = 50 * 1024 * 1024;
+  if (st.size <= MAX_HISTORY_BYTES) {
+    text = fs.readFileSync(file, 'utf8');
+  } else {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(MAX_HISTORY_BYTES);
+      const n = fs.readSync(fd, buf, 0, MAX_HISTORY_BYTES, st.size - MAX_HISTORY_BYTES);
+      text = buf.subarray(0, n).toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  const skipPrefixes = ['<environment_context>', '<permissions instructions>', '<skills_instructions>', '<collaboration_mode>', '<turn_aborted>', '# AGENTS.md'];
+  const messages = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let o;
+    try { o = JSON.parse(trimmed); } catch { continue; }
+    if (o.type !== 'response_item' || !o.payload || o.payload.type !== 'message') continue;
+    const role = o.payload.role;
+    if (role !== 'user' && role !== 'assistant') continue;
+    const content = Array.isArray(o.payload.content) ? o.payload.content : [];
+    const msgText = content
+      .filter((c) => c && (c.type === 'input_text' || c.type === 'output_text'))
+      .map((c) => c.text || '')
+      .join('\n')
+      .trim();
+    if (!msgText) continue;
+    if (role === 'user' && skipPrefixes.some((prefix) => msgText.startsWith(prefix))) continue;
+    messages.push({
+      timestamp: o.timestamp || null,
+      role,
+      phase: o.payload.phase || null,
+      text: msgText.length > 8000 ? msgText.slice(0, 8000) + '\n…（已截断）' : msgText,
+    });
+  }
+
+  return textResult(truncate(JSON.stringify({
+    session_id: id,
+    thread_name: (idx && idx.thread_name) || meta.title || null,
+    cwd: meta.cwd || null,
+    model: meta.model || null,
+    total_messages: messages.length,
+    messages: messages.slice(-limit),
+  }, null, 2)));
+}
+
+async function toolCodexCliStatus() {
+  const info = await findCodexExe();
+  const versionRes = await runCodexCli(['--version'], { timeoutMs: 10000 });
+  const version = (versionRes.stdout || versionRes.stderr || '').trim();
+
+  let daemon = null;
+  try {
+    const dr = await runCodexCli(['app-server', 'daemon', 'version'], { timeoutMs: 8000 });
+    const raw = (dr.stdout || '').trim();
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch { /* 非 JSON */ }
+    daemon = {
+      exit_code: dr.code,
+      info: parsed || raw || (dr.stderr || '').trim() || null,
+    };
+  } catch (err) {
+    daemon = { exit_code: -1, error: String((err && err.message) || err) };
+  }
+
+  let configSummary = null;
+  try {
+    const cfgText = fs.readFileSync(path.join(CODEX_HOME, 'config.toml'), 'utf8');
+    const safe = {};
+    for (const line of cfgText.split(/\r?\n/)) {
+      const t = line.trim();
+      const m = t.match(/^(model|model_provider|model_reasoning_effort|sandbox_mode|approval_policy)\s*=\s*"?(.*?)"?$/);
+      if (m) safe[m[1]] = m[2];
+      const b = t.match(/^base_url\s*=\s*"([^"]+)"/);
+      if (b && !safe.base_url) safe.base_url = b[1];
+    }
+    configSummary = safe;
+  } catch { /* 忽略配置读取失败 */ }
+
+  const metas = listTaskMetas();
+  const counts = {};
+  for (const m of metas) counts[m.status] = (counts[m.status] || 0) + 1;
+
+  const summary = {
+    ok: versionRes.code === 0,
+    codex: {
+      exe: info.exe,
+      source: info.source,
+      version: version || null,
+      version_exit_code: versionRes.code,
+    },
+    daemon,
+    config: configSummary,
+    plugin: {
+      name: SERVER_NAME,
+      version: PLUGIN_VERSION,
+      codex_home: CODEX_HOME,
+      sessions_dir: CODEX_SESSIONS_DIR,
+      tasks_dir: CODEX_TASKS_DIR,
+      endpoint: `http://${cfg.host}:${cfg.port}${cfg.path}`,
+      tools: TOOL_DEFS.length,
+    },
+    tasks: {
+      total: metas.length,
+      counts,
+    },
+  };
+  return textResult(truncate(JSON.stringify(summary, null, 2)), versionRes.code !== 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -849,6 +1884,131 @@ const TOOL_DEFS = [
     },
     annotations: { title: '打开网址', openWorldHint: true },
   },
+  {
+    name: 'codex_run_task',
+    title: '运行 Codex 任务（同步）',
+    description:
+      '调用本机 Codex CLI 执行一个任务并等待完成：新建会话或通过 session_id 续接已有会话。返回 session_id、最终回复、用量与错误信息。长任务请改用 codex_start_task。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: '要交给 Codex 执行的任务说明' },
+        cwd: { type: 'string', description: '工作目录（可选，默认用户主目录；续接会话时默认沿用原会话目录）' },
+        model: { type: 'string', description: '可选：模型名，覆盖 Codex 配置' },
+        sandbox: {
+          type: 'string',
+          enum: ['read-only', 'workspace-write', 'danger-full-access'],
+          description: '可选：新会话的沙箱模式（codex exec resume 不支持该参数）',
+        },
+        effort: { type: 'string', description: '可选：推理强度，例如 low / medium / high / xhigh' },
+        timeout_sec: { type: 'number', description: '同步等待超时秒数，默认 180，范围 1-600', default: 180, minimum: 1, maximum: 600 },
+        session_id: { type: 'string', description: '可选：已有会话的 UUID 或会话名，提供后执行 codex exec resume' },
+        skip_git_repo_check: { type: 'boolean', description: '非 Git 目录也允许运行，默认 true', default: true },
+        full_auto: { type: 'boolean', description: '危险选项：映射为 --dangerously-bypass-approvals-and-sandbox，默认 false', default: false },
+      },
+      required: ['prompt'],
+    },
+    annotations: { title: '运行 Codex 任务（同步）', destructiveHint: true, openWorldHint: true },
+  },
+  {
+    name: 'codex_start_task',
+    title: '创建 Codex 后台会话任务',
+    description:
+      '创建一个后台 Codex 任务（独立进程，写入 Codex 会话），立即返回 task_id 与 session_id。任务元数据和 JSONL 日志持久化，服务重启后仍可查询/取消。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: '要交给 Codex 执行的任务说明' },
+        cwd: { type: 'string', description: '工作目录（可选，默认用户主目录；续接会话时默认沿用原会话目录）' },
+        model: { type: 'string', description: '可选：模型名，覆盖 Codex 配置' },
+        sandbox: {
+          type: 'string',
+          enum: ['read-only', 'workspace-write', 'danger-full-access'],
+          description: '可选：新会话的沙箱模式（续接已有会话时忽略）',
+        },
+        effort: { type: 'string', description: '可选：推理强度，例如 low / medium / high / xhigh' },
+        timeout_sec: { type: 'number', description: '后台任务超时秒数，默认 1800，范围 1-86400', default: 1800, minimum: 1, maximum: 86400 },
+        session_id: { type: 'string', description: '可选：已有会话的 UUID 或会话名，提供后创建续接该会话的后台任务' },
+        skip_git_repo_check: { type: 'boolean', description: '非 Git 目录也允许运行，默认 true', default: true },
+        full_auto: { type: 'boolean', description: '危险选项：映射为 --dangerously-bypass-approvals-and-sandbox，默认 false', default: false },
+      },
+      required: ['prompt'],
+    },
+    annotations: { title: '创建 Codex 后台会话任务', destructiveHint: true, openWorldHint: true },
+  },
+  {
+    name: 'codex_task_status',
+    title: '查询 Codex 任务状态',
+    description: '按 task_id 查询后台 Codex 任务的状态、session_id、最终消息、用量和日志尾部；服务重启后仍可用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'codex_start_task 返回的 task_id' },
+        tail_chars: { type: 'integer', description: '日志尾部字符数，默认 4000，范围 0-50000', default: 4000, minimum: 0, maximum: 50000 },
+      },
+      required: ['task_id'],
+    },
+    annotations: { title: '查询 Codex 任务状态', readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'codex_task_list',
+    title: '列出 Codex 后台任务',
+    description: '列出由本插件创建的 Codex 后台任务及状态统计，可按状态过滤。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', description: '最多返回数量，默认 20，范围 1-100', default: 20, minimum: 1, maximum: 100 },
+        status: { type: 'string', description: '可选：按状态过滤，如 running / completed / failed / cancelled / timed_out' },
+      },
+    },
+    annotations: { title: '列出 Codex 后台任务', readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'codex_task_cancel',
+    title: '取消 Codex 后台任务',
+    description: '终止指定 task_id 对应的后台 Codex 进程树并标记为已取消。',
+    inputSchema: {
+      type: 'object',
+      properties: { task_id: { type: 'string', description: '要取消的 task_id' } },
+      required: ['task_id'],
+    },
+    annotations: { title: '取消 Codex 后台任务', destructiveHint: true, openWorldHint: false },
+  },
+  {
+    name: 'codex_session_list',
+    title: '列出 Codex 会话',
+    description: '读取本机 Codex 会话索引与 rollout 文件，返回最近会话的 id、标题、更新时间、工作目录、模型等信息，可按关键词或 cwd 过滤。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', description: '最多返回数量，默认 20，范围 1-100', default: 20, minimum: 1, maximum: 100 },
+        query: { type: 'string', description: '可选：按标题、会话 id、cwd、模型、来源做包含匹配' },
+        cwd: { type: 'string', description: '可选：只返回指定工作目录的会话' },
+      },
+    },
+    annotations: { title: '列出 Codex 会话', readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'codex_session_history',
+    title: '读取 Codex 会话记录',
+    description: '读取指定 Codex 会话的近期 user/assistant 消息记录，支持会话 UUID 或会话名。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: '会话 UUID 或会话名' },
+        limit: { type: 'integer', description: '返回最近多少条消息，默认 20，范围 1-100', default: 20, minimum: 1, maximum: 100 },
+      },
+      required: ['session_id'],
+    },
+    annotations: { title: '读取 Codex 会话记录', readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'codex_cli_status',
+    title: '检查 Codex CLI 状态',
+    description: '检测本机 Codex CLI 可执行文件、版本、daemon 状态、当前模型配置摘要（脱敏）以及插件后台任务概况。',
+    inputSchema: { type: 'object', properties: {} },
+    annotations: { title: '检查 Codex CLI 状态', readOnlyHint: true, openWorldHint: false },
+  },
 ];
 
 const TOOL_HANDLERS = {
@@ -861,6 +2021,14 @@ const TOOL_HANDLERS = {
   clipboard: toolClipboard,
   http_fetch: toolHttpFetch,
   open_url: toolOpenUrl,
+  codex_run_task: toolCodexRunTask,
+  codex_start_task: toolCodexStartTask,
+  codex_task_status: toolCodexTaskStatus,
+  codex_task_list: toolCodexTaskList,
+  codex_task_cancel: toolCodexTaskCancel,
+  codex_session_list: toolCodexSessionList,
+  codex_session_history: toolCodexSessionHistory,
+  codex_cli_status: toolCodexCliStatus,
 };
 
 // ---------------------------------------------------------------------------
@@ -968,7 +2136,7 @@ async function processJsonRpc(msg) {
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: SERVER_NAME, version: PLUGIN_VERSION },
             instructions:
-              'Windows 本机工具集（Codex MCP HTTP 插件）。提供 PowerShell 命令执行、文件读写、目录浏览、系统信息、屏幕截图、剪贴板、HTTP 请求、打开网址等工具。所有工具操作的都是运行本服务的这台 Windows 电脑。',
+              'Windows 本机工具集（Codex MCP HTTP 插件）。提供 PowerShell 命令执行、文件读写、目录浏览、系统信息、屏幕截图、剪贴板、HTTP 请求、打开网址等本机工具；并可通过 Codex CLI 同步/后台执行 Codex 任务、管理任务状态与取消、查看和续接 Codex 会话及检查 CLI 状态。所有工具操作的都是运行本服务的这台 Windows 电脑。',
           },
         };
       }
