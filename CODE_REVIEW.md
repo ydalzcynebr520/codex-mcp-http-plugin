@@ -6,6 +6,28 @@
 - **审查环境**：Windows 11、Node.js v22.23.2、PowerShell 7.6.4、Windows PowerShell 5.1
 - **审查方法**：完整阅读每个文件（非片段 grep）；对每条结论锚定 `file:line`；对疑似缺陷先在临时副本中做复现实验，再修复并做全链路回归（符合 `rigorous-code-work` 准则）
 
+## v1.1.0 增量审查（2026-12-30）
+
+在 v1.0.1 基础上新增 Codex 集成（8 个工具）与 `cli.mjs`，并对增量代码做了审查与实测：
+
+| 项目 | 结论 / 处理 |
+|---|---|
+| `codex exec resume` 不支持 `-s/--sandbox` | 续接任务不传该参数，沿用原会话设置，并在工具说明与 README 中注明 |
+| 新版 Codex CLI `--json` 事件为 `thread.started` / `turn.completed` / `item.completed` 等 | 事件解析兼容新旧字段；最终回复优先读 `-o` 输出文件，缺失时回退到 `agent_message` 项；usage 与命令数按事件统计 |
+| Windows `.cmd` 包装器后台启动出现参数拆分与 stdin EOF 问题 | `.cmd/.bat` 使用 `windowsVerbatimArguments: true` + 临时 prompt 文件重定向，非 detached；真实 `.exe` 使用 detached + stdin 管道，可跨服务重启存活 |
+| 后台任务超时与取消 | 超时检查在 `codex_task_status` 刷新阶段执行并 `taskkill /T /F`；取消后写入 `cancelled`；进程消失且未完成标记 `failed` |
+| `codex exec resume` 缺少 `--json` 或参数顺序问题 | 经隔离环境实测同步/后台续接均通过（`exec resume --json ... <session_id>`） |
+| 会话标题缺失 | `session_index.jsonl` 缺失标题时回退到 rollout `session_meta` / `user_message` 首行摘要 |
+| 路径与令牌安全 | `codexExe` 只从配置/环境变量/已知安装位置获取，不拼接用户输入执行；`codex_cli_status` 返回脱敏模型配置摘要（不返回 token / API Key）；`data/codex-tasks/` 已加入 `.gitignore` |
+
+**验证结果**：
+
+- `node --check server.mjs`、`node --check cli.mjs`、`node --check test-client.mjs` 均 exit 0
+- `test-client.mjs` **46 / 46** 通过
+- 隔离模拟 Codex CLI 环境：同步任务、会话续接、后台任务启动/完成/查询、取消、超时终止、`--wait` 全部通过
+- 真实 Codex CLI：`codex_cli_status`、`codex_session_list`（本机 200+ 会话）、`codex_session_history` 正常；`codex_start_task` 创建后台任务并捕获真实 `session_id`，重启 MCP 服务后 `codex_task_status` 仍识别存活 PID，`codex_task_cancel` 成功终止并标记 `cancelled`
+- 真实模型调用受当前模型提供方网络错误影响返回 `timed_out`（错误原样透传），不属于插件编排逻辑缺陷
+
 ## 结论
 
 代码整体结构清晰，MCP Streamable HTTP 协议处理（握手、通知返回 202、批量请求、未知方法 -32601、未知工具 -32602、工具错误 `isError`、Bearer 鉴权、恒定时间令牌比较）经自检与实验验证正确；共发现并修复 **13 项问题**：高危 1 项、中危 5 项、低危 7 项。修复后 `test-client.mjs` **31/31** 通过（插件目录内与 `--url/--token` 远程两种模式），其余边界行为均通过实验验证。另有若干设计取舍经核对记录在"已核对、未修改"一节。
@@ -105,7 +127,7 @@
 
 - **证据（修复前 `server.mjs:1064-1068`）**：`const resp = await fetch(.../health); return resp.ok;`。
 - **修复（`server.mjs:1172-1179`）**：读取 JSON 并校验 `health.status === 'ok' && health.name === SERVER_NAME`。
-- **验证**：配置 `name: "other-name"`、PID 文件指向存活进程、端口指向真实服务（其 `/health` 的 `name` 为 `codex-http-tools`）→ 修复后不再误判"服务已在运行"（日志显示按新实例启动），符合预期。
+- **验证**：配置 `name: "other-name"`、PID 文件指向存活进程、端口指向真实服务（其 `/health` 的 `name` 为 `codex-mcp-http-tools`）→ 修复后不再误判"服务已在运行"（日志显示按新实例启动），符合预期。
 
 ### 9. [低] 子进程输出超过 4 MB 被静默丢弃
 
