@@ -1,17 +1,21 @@
 {
   "name": "codex-mcp-http-plugin",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "private": true,
-  "description": "Codex 的 MCP HTTP 插件（Streamable HTTP /mcp 端点）：支持 IP 访问、局域网自定义域名、Bearer Token 鉴权、9 个 Windows 本机工具与登录静默自启动（无窗口），零 npm 依赖",
+  "description": "Codex 的 MCP HTTP 插件（Streamable HTTP /mcp 端点）：支持 IP/自定义域名访问、Bearer Token 鉴权、17 个 Windows 本机与 Codex 任务/会话工具、命令行 CLI 与登录静默自启动（无窗口），零 npm 依赖",
   "license": "MIT",
   "author": "ydalzcynebr520",
   "type": "module",
   "main": "server.mjs",
+  "bin": {
+    "codex-mcp-http": "cli.mjs"
+  },
   "engines": {
     "node": ">=18"
   },
   "scripts": {
     "start": "node server.mjs",
+    "cli": "node cli.mjs",
     "test": "node test-client.mjs"
   }
 }
