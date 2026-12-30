@@ -222,7 +222,7 @@ const probeFile = path.join(probeDir, 'probe.txt');
   let status = null;
   try { status = JSON.parse(text); } catch { /* 忽略 */ }
   check(!!result && result.isError !== true && !!status && !!status.codex, '调用 codex_cli_status', text.slice(0, 200));
-  check(!!status && !!status.plugin && status.plugin.version === '1.1.0', 'codex_cli_status 返回插件版本 1.1.0', status && status.plugin ? status.plugin.version : text.slice(0, 120));
+  check(!!status && !!status.plugin && status.plugin.version === '1.2.0', 'codex_cli_status 返回插件版本 1.2.0', status && status.plugin ? status.plugin.version : text.slice(0, 120));
 }
 {
   const r = await rpc('tools/call', { name: 'codex_session_list', arguments: { limit: 3 } });
@@ -271,12 +271,12 @@ const probeFile = path.join(probeDir, 'probe.txt');
   check(!!(r.json && r.json.result && r.json.result.isError === true), '不存在的文件返回 isError=true');
 }
 
-// 14. ?token= 查询参数鉴权
+// 14. ?token= 查询参数鉴权已移除：只接受 Authorization 请求头
 {
   const u = new URL(baseUrl);
   u.searchParams.set('token', token);
   const r = await post({ jsonrpc: '2.0', id: 9999, method: 'ping' }, { auth: false, url: u.toString() });
-  check(r.status === 200 && !!r.json && r.json.result !== undefined, '?token= 查询参数鉴权可用', `status=${r.status}`);
+  check(r.status === 401, '?token= 查询参数被拒绝（401，仅接受 Authorization 请求头）', `status=${r.status}`);
 }
 
 console.log(`\n结果: ${passed} 通过, ${failed} 失败`);

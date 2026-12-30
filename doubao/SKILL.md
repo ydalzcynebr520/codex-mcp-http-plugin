@@ -1,10 +1,10 @@
 ---
 name: codex-mcp-http
-version: 1.1.0
+version: 1.2.0
 description: 在豆包中通过本地 Codex MCP HTTP 插件的零依赖 CLI 操作本机 Windows 电脑，以及创建、续接、查询和取消 Codex 任务/会话。当用户要求运行 PowerShell、读写本机文件、查看系统信息、截图、剪贴板、HTTP 请求、打开链接，或让 Codex 执行任务、创建会话、查看会话历史时使用。
 ---
 
-# Codex MCP HTTP（豆包本地技能模板）
+# Codex MCP HTTP（可选客户端技能模板：豆包本地技能）
 
 本技能让豆包通过 `codex-mcp-http-plugin` 的零依赖 CLI 调用本机 MCP 服务（`codex_http_tools`，17 个工具：9 个 Windows 本机工具 + 8 个 Codex 任务/会话工具）。
 
@@ -105,4 +105,4 @@ CLI 会自动读取同目录 `config.json` 中的地址与访问令牌，**不�
 4. `--cwd` 传绝对路径，且目录必须存在。
 5. 不要用 `--full-auto` 绕过审批，除非用户明确授权。
 6. 返回内容过长时只总结关键信息，不要原样粘贴整段日志或大文件。
-7. 局域网其他设备访问地址为 `http://<本机IP>:8765/mcp`，需带 `Authorization: Bearer <令牌>`；令牌在 `$dir\config.json` 中，禁止外泄。
+7. 局域网其他设备访问地址为 `https://<本机IP>:8766/mcp`（默认关闭；需在服务端运行 `install.ps1 -EnableLan` 显式启用 HTTPS 局域网监听），需带 `Authorization: Bearer <令牌>`；令牌在 `$dir\config.json` 中，禁止外泄。

@@ -6,7 +6,8 @@
 .DESCRIPTION
     依次完成：
       1. 准备 Node.js 运行时（优先使用系统安装的 Node.js；没有则复制当前可用的 node.exe 到 runtime\ 目录）
-      2. 生成/更新 config.json（端口、监听地址、随机访问令牌）
+      2. 生成/更新 config.json（端口、随机访问令牌；默认仅监听 127.0.0.1）
+         如指定 -EnableLan，则同时生成自签名 HTTPS 证书并启用局域网 HTTPS 监听（默认 8766）
       3. 停止旧的服务实例
       4. 注册到 Codex 配置 ~/.codex/config.toml：
              [mcp_servers.codex_http_tools]
@@ -15,13 +16,20 @@
          Codex 启动时会自动加载该 HTTP MCP 服务器（修改后需重启 Codex 生效）
       5. 在当前用户的“启动”文件夹写入 CodexMcpPlugin.vbs：
          登录 Windows 时用 wscript 以隐藏窗口方式启动服务（不显示任何界面）
-      6. 后台静默启动服务并等待 /health 就绪；尝试添加 Windows 防火墙入站规则（需要管理员权限）
+      6. 后台静默启动服务并等待 /health 就绪；仅当指定 -EnableLan 且为管理员时添加
+         仅限“专用网络 + 本地子网”的 HTTPS 防火墙入站规则
 
 .PARAMETER ServerName
     Codex config.toml 中的 MCP 服务器名称，默认 codex_http_tools
 
 .PARAMETER Port
-    监听的 TCP 端口；默认沿用 config.json 的值（不存在则 8765）
+    本地回环 HTTP 监听的 TCP 端口；默认沿用 config.json 的值（不存在则 8765）
+
+.PARAMETER EnableLan
+    显式启用局域网访问：仅暴露 HTTPS 端口（默认 8766）并生成自签名证书；不开放本地 HTTP 端口到局域网
+
+.PARAMETER LanPort
+    局域网 HTTPS 监听端口；默认沿用 config.json 中 lan.port（不存在则 8766）
 
 .PARAMETER NoAutoStart
     不写入登录自启动（启动文件夹 VBS）
@@ -36,12 +44,14 @@
     pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 .EXAMPLE
-    pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Port 9630
+    pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -EnableLan
 #>
 [CmdletBinding()]
 param(
     [string]$ServerName = 'codex_http_tools',
     [int]$Port = 0,
+    [switch]$EnableLan,
+    [int]$LanPort = 0,
     [switch]$NoAutoStart,
     [switch]$NoCodexConfig,
     [switch]$NoStart
@@ -88,6 +98,14 @@ function Resolve-NodeExe {
 # ---------------------------------------------------------------------------
 # 2. config.json
 # ---------------------------------------------------------------------------
+function New-RandomHex {
+    param([int]$ByteCount = 24)
+    $bytes = New-Object byte[] $ByteCount
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    return (-join ($bytes | ForEach-Object { $_.ToString('x2') }))
+}
+
 function Read-Config {
     $cfg = [ordered]@{}
     if (Test-Path -LiteralPath $ConfigPath) {
@@ -105,22 +123,75 @@ function Read-Config {
         }
     }
     if (-not $cfg['name']) { $cfg['name'] = 'codex-http-tools' }
-    if (-not $cfg['host']) { $cfg['host'] = '0.0.0.0' }
+    # 本地 HTTP 始终只监听回环地址；局域网访问只能通过 -EnableLan 启用的 HTTPS 监听
+    $cfg['host'] = '127.0.0.1'
     if (-not $cfg['port']) { $cfg['port'] = 8765 }
     if ($Port -gt 0) { $cfg['port'] = $Port }
     if (-not $cfg['path']) { $cfg['path'] = '/mcp' }
     $cfg['path'] = '/' + ([string]$cfg['path']).Trim('/')
     if ($cfg['path'] -eq '/') { $cfg['path'] = '/mcp' }
-    if (-not $cfg['token']) {
-        $bytes = New-Object byte[] 24
-        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-        $rng.GetBytes($bytes)
-        $rng.Dispose()
-        $cfg['token'] = -join ($bytes | ForEach-Object { $_.ToString('x2') })
-    }
+    if (-not $cfg['token']) { $cfg['token'] = New-RandomHex -ByteCount 24 }
     if ($null -eq $cfg['requireToken']) { $cfg['requireToken'] = $true }
     if (-not $cfg['maxOutputChars']) { $cfg['maxOutputChars'] = 200000 }
+
+    $lan = [ordered]@{ enabled = $false; port = 8766; pfxPath = 'certs/lan-server.pfx'; pfxPassphrase = '' }
+    if ($cfg['lan']) {
+        try {
+            foreach ($p in $cfg['lan'].PSObject.Properties) { $lan[$p.Name] = $p.Value }
+        } catch {
+            try { foreach ($k in $cfg['lan'].Keys) { $lan[$k] = $cfg['lan'][$k] } } catch {}
+        }
+    }
+    if ($LanPort -gt 0) { $lan['port'] = $LanPort }
+    $lanPortNum = 0
+    if (-not [int]::TryParse([string]$lan['port'], [ref]$lanPortNum) -or $lanPortNum -lt 1 -or $lanPortNum -gt 65535) {
+        $lan['port'] = 8766
+    }
+    if ([int]$lan['port'] -eq [int]$cfg['port']) {
+        $lan['port'] = if ([int]$cfg['port'] -eq 8766) { 8767 } else { 8766 }
+    }
+    if (-not $lan['pfxPath']) { $lan['pfxPath'] = 'certs/lan-server.pfx' }
+    if (-not $lan['pfxPassphrase']) { $lan['pfxPassphrase'] = New-RandomHex -ByteCount 16 }
+    $lan['enabled'] = [bool]$EnableLan
+    $cfg['lan'] = $lan
     return $cfg
+}
+
+function Ensure-LanCertificate {
+    param([string]$RootDir, [string]$PfxRelative, [string]$Passphrase)
+    if (-not (Get-Command New-SelfSignedCertificate -ErrorAction SilentlyContinue)) {
+        throw '未找到 New-SelfSignedCertificate（需要 Windows 10/11 的 PKI 模块）。可自行准备 PFX 证书并配置 config.json 的 lan.pfxPath 与 lan.pfxPassphrase。'
+    }
+    $pfxPath = if ([IO.Path]::IsPathRooted($PfxRelative)) { $PfxRelative } else { Join-Path $RootDir $PfxRelative }
+    $certDir = Split-Path -Parent $pfxPath
+    if (-not (Test-Path -LiteralPath $certDir)) { New-Item -ItemType Directory -Force -Path $certDir | Out-Null }
+    $pemPath = [IO.Path]::ChangeExtension($pfxPath, '.pem')
+    $cerPath = [IO.Path]::ChangeExtension($pfxPath, '.cer')
+
+    $dnsNames = @('localhost')
+    if ($env:COMPUTERNAME) { $dnsNames += $env:COMPUTERNAME.ToLowerInvariant() }
+    $ipList = @('127.0.0.1') + @(Get-LanIPv4) | Select-Object -Unique
+    $sanParts = @()
+    foreach ($d in $dnsNames) { $sanParts += "DNS=$d" }
+    foreach ($ip in $ipList) { $sanParts += "IPAddress=$ip" }
+    $san = $sanParts -join '&'
+
+    $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=codex-mcp-http-plugin' `
+        -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy Exportable `
+        -KeyUsage DigitalSignature,KeyEncipherment `
+        -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.1', "2.5.29.17={text}$san") `
+        -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddYears(1) -ErrorAction Stop
+    try {
+        $secure = ConvertTo-SecureString -String $Passphrase -AsPlainText -Force
+        Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $secure -Force -ErrorAction Stop | Out-Null
+        Export-Certificate -Cert $cert -FilePath $cerPath -Type CERT -Force -ErrorAction Stop | Out-Null
+        $b64 = [Convert]::ToBase64String($cert.RawData, 'InsertLineBreaks')
+        $pem = "-----BEGIN CERTIFICATE-----`r`n$b64`r`n-----END CERTIFICATE-----`r`n"
+        [System.IO.File]::WriteAllText($pemPath, $pem, (New-Object System.Text.UTF8Encoding($false)))
+    } finally {
+        Remove-Item -LiteralPath ('Cert:\CurrentUser\My\' + $cert.Thumbprint) -Force -ErrorAction SilentlyContinue
+    }
+    return [pscustomobject]@{ PfxPath = $pfxPath; PemPath = $pemPath; CerPath = $cerPath; San = $san }
 }
 
 # ---------------------------------------------------------------------------
@@ -251,20 +322,31 @@ function Start-Server {
 }
 
 # ---------------------------------------------------------------------------
-# 7. 防火墙入站规则（可选，需要管理员）
+# 7. 防火墙入站规则（仅 -EnableLan 且管理员时添加，限制专用网络 + 本地子网）
 # ---------------------------------------------------------------------------
-function Add-FirewallRule {
-    param([int]$Port)
-    $ruleName = "Codex MCP HTTP Plugin (TCP $Port)"
+function Remove-PluginFirewallRules {
+    try {
+        $rules = @(Get-NetFirewallRule -DisplayName 'Codex MCP HTTP Plugin*' -ErrorAction SilentlyContinue)
+        if ($rules.Count -gt 0) {
+            $rules | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+            return $rules.Count
+        }
+        return 0
+    } catch {
+        return -1
+    }
+}
+
+function Add-LanFirewallRule {
+    param([int]$HttpsPort)
+    $ruleName = "Codex MCP HTTP Plugin HTTPS (TCP $HttpsPort)"
     try {
         $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
         $principal = New-Object Security.Principal.WindowsPrincipal($identity)
         $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         if (-not $isAdmin) { return 'no-admin' }
-        $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
-        if (-not $existing) {
-            New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Profile Any | Out-Null
-        }
+        Remove-PluginFirewallRules | Out-Null
+        New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $HttpsPort -Profile Private -RemoteAddress LocalSubnet | Out-Null
         return 'ok'
     } catch {
         return 'failed'
@@ -307,9 +389,16 @@ Write-Ok "Node.js: $nodeExe ($nodeVersionText)"
 Write-Step '2/6 生成/更新 config.json'
 $cfg = Read-Config
 $Port = [int]$cfg['port']
+$LanPort = [int]$cfg['lan']['port']
+$lanCert = $null
+if ($EnableLan) {
+    Write-Host '    正在生成局域网 HTTPS 自签名证书（当前用户证书存储，无需管理员）...'
+    $lanCert = Ensure-LanCertificate -RootDir $Root -PfxRelative ([string]$cfg['lan']['pfxPath']) -Passphrase ([string]$cfg['lan']['pfxPassphrase'])
+    Write-Ok "HTTPS 证书: $($lanCert.PfxPath)"
+}
 $cfgJson = ($cfg | ConvertTo-Json -Depth 8) + "`n"
 [System.IO.File]::WriteAllText($ConfigPath, $cfgJson, (New-Object System.Text.UTF8Encoding($false)))
-Write-Ok "配置: $ConfigPath （端口 $Port，监听 $($cfg['host'])，路径 $($cfg['path'])）"
+Write-Ok "配置: $ConfigPath （HTTP 端口 $Port，监听 $($cfg['host'])，路径 $($cfg['path'])，局域网 HTTPS: $(if ($EnableLan) { '端口 ' + $LanPort } else { '未启用' })）"
 
 Write-Step '3/6 停止旧的服务实例'
 $stopped = @(Stop-OldServer)
@@ -343,33 +432,47 @@ if ($NoStart) {
     Write-Ok "服务运行中 (pid $($health.pid)): http://127.0.0.1:$Port$($cfg['path'])"
 }
 
-$fw = Add-FirewallRule -Port $Port
 $lanIps = @(Get-LanIPv4)
+if ($EnableLan) {
+    $fw = Add-LanFirewallRule -HttpsPort $LanPort
+} else {
+    $removedFw = Remove-PluginFirewallRules
+    $fw = 'disabled'
+}
 
 Write-Host ''
 Write-Host '================ 安装完成 ================' -ForegroundColor Green
 Write-Host "插件目录:   $Root"
 Write-Host "本地端点:   http://127.0.0.1:$Port$($cfg['path'])"
-foreach ($ip in $lanIps) {
-    Write-Host "局域网端点: http://${ip}:$Port$($cfg['path'])"
+if ($EnableLan) {
+    foreach ($ip in $lanIps) {
+        Write-Host "局域网端点: https://${ip}:${LanPort}$($cfg['path'])"
+    }
+    if ($lanCert) {
+        Write-Host "HTTPS 证书: $($lanCert.PemPath)（自签名，其他设备需信任该证书）"
+    }
+    Write-Host "健康检查:   http://127.0.0.1:$Port/health"
+} else {
+    Write-Host '局域网访问: 未启用（仅回环监听；需要时运行 .\install.ps1 -EnableLan）'
+    Write-Host "健康检查:   http://127.0.0.1:$Port/health"
+    if ($removedFw -gt 0) { Write-Host "防火墙:     已移除旧的插件入站规则 $removedFw 条" }
 }
-Write-Host "健康检查:   http://127.0.0.1:$Port/health"
 Write-Host "访问令牌:   $($cfg['token'])"
-Write-Host '认证方式:   Authorization: Bearer <令牌>   （或 ?token=<令牌>）'
+Write-Host '认证方式:   Authorization: Bearer <令牌>（仅支持请求头，不接受 URL 查询参数）'
 if (-not $NoCodexConfig) { Write-Host "Codex 配置: [mcp_servers.$ServerName]（重启 Codex 后自动加载）" }
 if ($vbsPath) { Write-Host "自启动:     $vbsPath" }
 if ($health) { Write-Host "服务状态:   运行中 (pid $($health.pid))" } else { Write-Host '服务状态:   未启动' }
 switch ($fw) {
-    'ok'       { Write-Host "防火墙:     已放行入站 TCP $Port" }
+    'ok'       { Write-Host "防火墙:     已放行 HTTPS 入站 TCP $LanPort（仅专用网络 + 本地子网）" }
     'no-admin' {
-        Write-Host '防火墙:     未放行入站（当前非管理员）'
+        Write-Host '防火墙:     未放行 HTTPS 入站（当前非管理员）'
         Write-Host "            如需局域网其他设备访问，请用管理员 PowerShell 执行:"
-        Write-Host "            New-NetFirewallRule -DisplayName `"Codex MCP HTTP Plugin (TCP $Port)`" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Profile Any"
+        Write-Host "            New-NetFirewallRule -DisplayName `"Codex MCP HTTP Plugin HTTPS (TCP $LanPort)`" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $LanPort -Profile Private -RemoteAddress LocalSubnet"
     }
-    default    {
-        Write-Host '防火墙:     添加规则失败'
+    'failed'   {
+        Write-Host '防火墙:     添加 HTTPS 入站规则失败'
         Write-Host "            请用管理员 PowerShell 执行:"
-        Write-Host "            New-NetFirewallRule -DisplayName `"Codex MCP HTTP Plugin (TCP $Port)`" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Profile Any"
+        Write-Host "            New-NetFirewallRule -DisplayName `"Codex MCP HTTP Plugin HTTPS (TCP $LanPort)`" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $LanPort -Profile Private -RemoteAddress LocalSubnet"
     }
 }
 Write-Host ''

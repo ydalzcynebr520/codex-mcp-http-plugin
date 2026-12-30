@@ -13,6 +13,7 @@
  */
 
 import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -21,7 +22,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const PLUGIN_VERSION = '1.1.0';
+const PLUGIN_VERSION = '1.2.0';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CONFIG_PATH = path.join(__dirname, 'config.json');
@@ -47,15 +48,35 @@ function normalizePath(p) {
   return p || '/mcp';
 }
 
+function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+}
+
+function normalizePort(value, fallback) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : fallback;
+}
+
+function buildDefaultLanConfig() {
+  return {
+    enabled: false,
+    port: 8766,
+    pfxPath: 'certs/lan-server.pfx',
+    pfxPassphrase: '',
+  };
+}
+
 function buildDefaultConfig() {
   return {
     name: 'codex-http-tools',
-    host: '0.0.0.0',
+    host: '127.0.0.1',
     port: 8765,
     path: '/mcp',
     requireToken: true,
     token: crypto.randomBytes(24).toString('hex'),
     maxOutputChars: 200000,
+    lan: buildDefaultLanConfig(),
   };
 }
 
@@ -110,13 +131,36 @@ function loadConfig() {
     needWrite = true;
   }
   cfg.name = String(cfg.name || 'codex-http-tools');
-  cfg.host = String(cfg.host || '0.0.0.0');
+  const rawHost = String(cfg.host || '127.0.0.1').trim() || '127.0.0.1';
+  if (!isLoopbackHost(rawHost)) {
+    log('WARN', `config.json 中的 host=${JSON.stringify(rawHost)} 不是回环地址，HTTP 监听已强制改为 127.0.0.1；如需局域网访问请运行 install.ps1 -EnableLan 启用 HTTPS 局域网监听`);
+    cfg.host = '127.0.0.1';
+    if (raw && raw.host !== undefined) needWrite = true;
+  } else {
+    cfg.host = rawHost;
+  }
   const portNum = Number(cfg.port);
   if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
     if (raw && raw.port !== undefined) log('WARN', `config.json 中的 port 无效 (${JSON.stringify(raw.port)})，改用 8765`);
     cfg.port = 8765;
   } else {
     cfg.port = portNum;
+  }
+  const rawLan = raw && raw.lan && typeof raw.lan === 'object' && !Array.isArray(raw.lan) ? raw.lan : {};
+  cfg.lan = { ...buildDefaultLanConfig(), ...rawLan };
+  cfg.lan.enabled = cfg.lan.enabled === true;
+  let lanPort = normalizePort(cfg.lan.port, 8766);
+  if (lanPort === cfg.port) {
+    lanPort = cfg.port === 8766 ? 8767 : 8766;
+    if (raw && raw.lan !== undefined) log('WARN', `config.json 中的 lan.port 与 port 冲突，已改用 ${lanPort}`);
+    needWrite = true;
+  }
+  cfg.lan.port = lanPort;
+  cfg.lan.pfxPath = String(cfg.lan.pfxPath || 'certs/lan-server.pfx');
+  cfg.lan.pfxPassphrase = String(cfg.lan.pfxPassphrase || '');
+  if (cfg.lan.enabled && !cfg.lan.pfxPassphrase) {
+    cfg.lan.pfxPassphrase = crypto.randomBytes(16).toString('hex');
+    needWrite = true;
   }
   cfg.path = normalizePath(cfg.path);
   cfg.requireToken = cfg.requireToken !== false;
@@ -1335,6 +1379,7 @@ async function toolCodexCliStatus() {
       sessions_dir: CODEX_SESSIONS_DIR,
       tasks_dir: CODEX_TASKS_DIR,
       endpoint: `http://${cfg.host}:${cfg.port}${cfg.path}`,
+      lan: cfg.lan.enabled ? { enabled: true, https_port: cfg.lan.port, path: cfg.path } : { enabled: false },
       tools: TOOL_DEFS.length,
     },
     tasks: {
@@ -2059,13 +2104,10 @@ function tokenEquals(a, b) {
   return crypto.timingSafeEqual(ba, bb);
 }
 
-function isAuthorized(req, url) {
+function isAuthorized(req) {
   const auth = String(req.headers['authorization'] || '').trim();
   const m = /^Bearer\s+(.+)$/i.exec(auth);
-  if (m && tokenEquals(m[1].trim(), cfg.token)) return true;
-  const q = url.searchParams.get('token');
-  if (q && tokenEquals(q, cfg.token)) return true;
-  return false;
+  return !!(m && tokenEquals(m[1].trim(), cfg.token));
 }
 
 function readBody(req, limit) {
@@ -2192,6 +2234,7 @@ function healthInfo() {
     endpoint: cfg.path,
     authRequired: cfg.requireToken,
     tools: TOOL_DEFS.length,
+    lan: cfg.lan.enabled ? { enabled: true, httpsPort: cfg.lan.port, path: cfg.path } : { enabled: false },
   };
 }
 
@@ -2223,11 +2266,11 @@ async function handleHttp(req, res) {
     return;
   }
 
-  if (cfg.requireToken && !isAuthorized(req, url)) {
+  if (cfg.requireToken && !isAuthorized(req)) {
     sendJson(
       res,
       401,
-      { error: 'unauthorized', message: '缺少或无效的访问令牌（Authorization: Bearer <token> 或 ?token=<token>）' },
+      { error: 'unauthorized', message: '缺少或无效的访问令牌（仅支持请求头 Authorization: Bearer <token>，不接受 URL 查询参数）' },
       { 'WWW-Authenticate': 'Bearer realm="codex-mcp"' }
     );
     return;
@@ -2301,7 +2344,7 @@ const cfg = loadConfig();
 const SERVER_NAME = cfg.name;
 const startedAt = Date.now();
 
-const server = http.createServer((req, res) => {
+function requestHandler(req, res) {
   handleHttp(req, res).catch((err) => {
     log('ERROR', `HTTP 处理异常: ${(err && err.stack) || err}`);
     try {
@@ -2311,21 +2354,35 @@ const server = http.createServer((req, res) => {
       /* 忽略 */
     }
   });
-});
-// requestTimeout 只限制“从客户端接收完整请求”的耗时，不影响工具执行时长（长耗时工具可达 600s）；
-// 保留有限值以防慢速请求长期占用连接。
-server.requestTimeout = 120000;
-server.headersTimeout = 60000;
-server.keepAliveTimeout = 65000;
+}
 
-server.on('error', (err) => {
-  if (err && err.code === 'EADDRINUSE') {
-    log('WARN', `端口 ${cfg.port} 已被占用，服务可能已在运行；本实例退出`);
-    process.exit(0);
-  }
-  log('ERROR', `服务器错误: ${(err && err.stack) || err}`);
-  process.exit(1);
-});
+function configureServerTimeouts(srv) {
+  // requestTimeout 只限制“从客户端接收完整请求”的耗时，不影响工具执行时长（长耗时工具可达 600s）；
+  // 保留有限值以防慢速请求长期占用连接。
+  srv.requestTimeout = 120000;
+  srv.headersTimeout = 60000;
+  srv.keepAliveTimeout = 65000;
+}
+
+function listenServer(srv, port, host, label) {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      srv.removeListener('listening', onListening);
+      if (err && err.code === 'EADDRINUSE') {
+        log('WARN', `${label} 端口 ${host}:${port} 已被占用，服务可能已在运行；本实例退出`);
+        process.exit(0);
+      }
+      reject(err);
+    };
+    const onListening = () => {
+      srv.removeListener('error', onError);
+      resolve();
+    };
+    srv.once('error', onError);
+    srv.once('listening', onListening);
+    srv.listen(port, host);
+  });
+}
 
 async function checkAlreadyRunning() {
   try {
@@ -2376,20 +2433,41 @@ async function main() {
       process.exit(0);
     }
 
-    server.listen(cfg.port, cfg.host, () => {
-      try {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-        fs.writeFileSync(PID_PATH, String(process.pid), 'utf8');
-      } catch {
-        /* 忽略 */
+    const httpServer = http.createServer(requestHandler);
+    configureServerTimeouts(httpServer);
+    await listenServer(httpServer, cfg.port, cfg.host, 'HTTP');
+
+    let httpsServer = null;
+    if (cfg.lan.enabled) {
+      const pfxFile = path.isAbsolute(cfg.lan.pfxPath) ? cfg.lan.pfxPath : path.join(__dirname, cfg.lan.pfxPath);
+      if (!fs.existsSync(pfxFile)) {
+        throw new Error(`已启用局域网 HTTPS，但证书文件不存在: ${pfxFile}。请重新运行 install.ps1 -EnableLan 生成证书。`);
       }
-      log(
-        'INFO',
-        `${SERVER_NAME} v${PLUGIN_VERSION} 已启动: http://${cfg.host}:${cfg.port}${cfg.path} ` +
-          `(pid ${process.pid}, token ${cfg.requireToken ? '已启用' : '未启用'})`
-      );
-      console.log(`Codex MCP HTTP plugin listening on http://${cfg.host}:${cfg.port}${cfg.path}`);
-    });
+      let pfx;
+      try {
+        pfx = fs.readFileSync(pfxFile);
+      } catch (err) {
+        throw new Error(`读取局域网 HTTPS 证书失败 (${pfxFile}): ${(err && err.message) || err}`);
+      }
+      httpsServer = https.createServer({ pfx, passphrase: cfg.lan.pfxPassphrase }, requestHandler);
+      configureServerTimeouts(httpsServer);
+      await listenServer(httpsServer, cfg.lan.port, '0.0.0.0', 'HTTPS(LAN)');
+    }
+
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(PID_PATH, String(process.pid), 'utf8');
+    } catch {
+      /* 忽略 */
+    }
+    const lanText = cfg.lan.enabled ? `，局域网 HTTPS: https://0.0.0.0:${cfg.lan.port}${cfg.path}` : '，局域网监听: 未启用';
+    log(
+      'INFO',
+      `${SERVER_NAME} v${PLUGIN_VERSION} 已启动: http://${cfg.host}:${cfg.port}${cfg.path}${lanText} ` +
+        `(pid ${process.pid}, token ${cfg.requireToken ? '已启用' : '未启用'})`
+    );
+    console.log(`Codex MCP HTTP plugin listening on http://${cfg.host}:${cfg.port}${cfg.path}`);
+    if (cfg.lan.enabled) console.log(`LAN HTTPS listening on https://0.0.0.0:${cfg.lan.port}${cfg.path}`);
   } catch (err) {
     log('ERROR', `启动失败: ${(err && err.stack) || err}`);
     process.exit(1);

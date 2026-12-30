@@ -1,10 +1,53 @@
 # 代码审查报告（codex-mcp-http-plugin）
 
-- **审查对象**：公开仓库 `codex-mcp-http-plugin`（起始提交 `5f95b5d`，审查并修复后版本 `v1.0.1`）
-- **审查范围**：仓库内全部 11 个受版本控制文件（`server.mjs`、`install.ps1`、`uninstall.ps1`、`service.ps1`、`test-client.mjs`、`query-tools.mjs`、`package.json`、`config.example.json`、`.gitignore`、`LICENSE`、`README.md`）
-- **审查日期**：2026-12-29
+- **审查对象**：公开仓库 `codex-mcp-http-plugin`（起始提交 `5f95b5d`，审查并修复后版本 `v1.2.0`）
+- **审查范围**：仓库内全部受版本控制文件（`server.mjs`、`install.ps1`、`uninstall.ps1`、`service.ps1`、`test-client.mjs`、`cli.mjs`、`query-tools.mjs`、`package.json`、`config.example.json`、`.gitignore`、`LICENSE`、`README.md`、`SECURITY.md`、`CHANGELOG.md`、`doubao/SKILL.md`、`skills/`、`.codex-plugin/` 等）
+- **审查日期**：2026-12-29（初版）；2026-12-30（v1.1.0 / v1.2.0 增量）
 - **审查环境**：Windows 11、Node.js v22.23.2、PowerShell 7.6.4、Windows PowerShell 5.1
-- **审查方法**：完整阅读每个文件（非片段 grep）；对每条结论锚定 `file:line`；对疑似缺陷先在临时副本中做复现实验，再修复并做全链路回归（符合 `rigorous-code-work` 准则）
+- **审查方法**：完整阅读每个文件（非片段 grep）；对每条结论锚定证据；对疑似缺陷先在临时副本中做复现实验，再修复并做全链路回归（符合 `rigorous-code-work` 准则）
+
+## v1.2.0 安全整改审查（2026-12-30）
+
+背景：社区 PR 维护者安全审查提出阻塞项——安装器默认监听所有网卡并以管理员权限对 `Any` 配置文件开放防火墙，单一凭据即可执行 PowerShell、读写文件、截图、剪贴板。v1.2.0 按以下要求整改并复核：
+
+| # | 级别 | 问题 | 整改措施 | 验证 |
+|---|---|---|---|---|
+| 1 | 高 | `install.ps1` / `server.mjs` 默认监听 `0.0.0.0:8765`，局域网 HTTP 明文暴露 | HTTP 只监听 `127.0.0.1:8765`；`loadConfig` 与安装脚本强制把旧 `host: 0.0.0.0` 等非回环值校正为 `127.0.0.1` 并写回告警 | 临时配置 `host: 0.0.0.0` 启动后配置被改写为 `127.0.0.1`，`Get-NetTCPConnection` 仅见 `127.0.0.1:18765` |
+| 2 | 高 | 默认以管理员权限对防火墙 `Profile Any` 放行 8765，范围过宽 | 局域网访问改为显式 `-EnableLan` 才启用独立 HTTPS 端口（默认 8766）；防火墙仅针对 HTTPS 端口，参数 `-Profile Private -RemoteAddress LocalSubnet`，不再使用 `Profile Any`；未启用时清理旧规则；非管理员输出需管理员执行的命令 | 临时安装 `-EnableLan -Port 18765 -LanPort 18766` 生成自签证书与配置；当前环境非管理员，输出受限管理员命令且未创建宽泛规则；管理员路径代码审查无 `Profile Any` |
+| 3 | 高 | 局域网 HTTP 明文，凭据可被窃听 | `-EnableLan` 使用当前用户证书存储生成 RSA 2048/SHA256 自签证书（SAN 含 `localhost`、计算机名、`127.0.0.1`、当前局域网 IPv4），导出 `certs/lan-server.pfx/.cer/.pem`；服务端 `node:https` 仅对 LAN 端口启用 TLS；PFX 密码随机生成并保存在本地 `config.json` | 临时服务监听 `0.0.0.0:18766` HTTPS，`https://127.0.0.1:18766/health` 与 `https://192.168.1.5:18766/health` 返回正常，HTTPS `tools/list` 返回 17 个工具 |
+| 4 | 中 | `?token=` 查询参数鉴权会把令牌带入 URL、历史与代理日志 | `isAuthorized` 只读取 `Authorization: Bearer <token>` 请求头；401 文案明确不接受 URL 查询参数；测试第 14 项改为断言 `?token=` 返回 401 | 临时服务与部署服务均实测 `?token=` 返回 401；自检 46/46 通过 |
+| 5 | 中 | 证书私钥可能误提交 | `.gitignore` / `.codexignore` 增加 `certs/`、`*.pfx`、`*.pem`、`*.key`；README/SECURITY 标明 `certs/` 不得公开；临时证书仅生成在临时目录并已清理 | `git` 忽略规则与公开副本文件清单核对，无证书/私钥/真实 `config.json` 进入公开副本 |
+| 6 | 低 | 文档与元数据把项目描述成主要服务 Codex/豆包 | README、插件元数据、技能描述统一改为“面向 Codex 及任意支持 Streamable HTTP 的 MCP 客户端”；豆包本地技能模板降级为可选适配，并在 README 第 6 节明确“非项目前提” | 全文检索确认无“仅支持豆包/只服务豆包”表述；`package.json` / `.codex-plugin/plugin.json` / 两个 `SKILL.md` 版本均为 `1.2.0` |
+
+### v1.2.0 改动文件
+
+- `server.mjs`：`import https`、版本 `1.2.0`、`isLoopbackHost` / `normalizePort` / `buildDefaultLanConfig`、默认 `host: 127.0.0.1` 与 `lan` 块、`loadConfig` 迁移与校验、仅请求头鉴权、`health` 与 `codex_cli_status` 的 LAN 状态、HTTP/HTTPS 双监听与启动失败退出
+- `install.ps1`：`-EnableLan` / `-LanPort`、自签证书生成与导出、受限防火墙规则与旧规则清理、配置迁移与输出提示
+- `service.ps1`：状态显示回环/HTTPS 监听与仅请求头认证
+- `cli.mjs`：clientInfo 版本 `1.2.0`
+- `test-client.mjs`：版本断言 `1.2.0`、`?token=` 401 断言
+- `config.example.json`：默认回环 + `lan` 块
+- `.gitignore` / `.codexignore`：证书私钥忽略规则
+- `package.json`、`package-lock.json`、`.codex-plugin/plugin.json`、`skills/codex-mcp-http/SKILL.md`、`doubao/SKILL.md`、`README.md`、`CHANGELOG.md`、`SECURITY.md`、`CODE_REVIEW.md`：版本、定位与安全说明同步
+
+### v1.2.0 验证记录
+
+- `node --check server.mjs` / `cli.mjs` / `test-client.mjs` 均 exit 0；PowerShell 7.6 与 Windows PowerShell 5.1 解析 `install.ps1` / `service.ps1` / `uninstall.ps1` 均 0 错误
+- 临时隔离端口 `18765`（HTTP）/ `18766`（HTTPS）安装与启动验证：
+  - `Get-NetTCPConnection` 仅见 `127.0.0.1:18765` 与 `0.0.0.0:18766`（HTTPS 为显式 `-EnableLan` 启用）
+  - `/health` 返回 `version: "1.2.0"`、`tools: 17`、`lan.enabled: true`
+  - HTTPS `/health`（`127.0.0.1` 与局域网 IP `192.168.1.5`）正常；HTTPS `tools/list` 返回 17 个工具
+  - `test-client.mjs` **46 / 46** 通过；`?token=` 返回 401
+  - 改为 `host: 0.0.0.0`、`lan.enabled: false` 后重启：仅监听 `127.0.0.1:18765`，`config.json` 被写回 `host: 127.0.0.1`，`/health` 显示 `lan.enabled: false`
+- 本机升级部署（`install.ps1 -EnableLan -NoCodexConfig`）后服务 PID 更新、`/health` 为 `1.2.0`；再次运行自检 46/46 通过；原 `config.json` 的 token 保留、`host` 从 `0.0.0.0` 迁移为 `127.0.0.1`
+- 当前执行环境非管理员，未能实际写入防火墙规则；安装脚本输出需管理员执行的命令，规则参数为 `-Profile Private -RemoteAddress LocalSubnet`，仅针对 HTTPS 端口
+
+### 残留风险与说明
+
+- 令牌持有者仍等同当前 Windows 用户权限（设计边界，未提供工具级白名单）；请仅在可信设备保存令牌
+- 自签名证书需客户端手动信任，且默认 SAN 不含自定义域名；自定义域名 HTTPS 建议使用反向代理 + 内部 CA / mkcert
+- 局域网 HTTPS 端口在 `-EnableLan` 时绑定 `0.0.0.0`，其实际可达范围依赖 Windows 防火墙规则；管理员需确认规则已生效且仅限 `Private` + `LocalSubnet`（当前非管理员测试环境未验证实际入站连通性）
+- 无请求限流 / OAuth；不面向公网多租户场景
 
 ## v1.1.0 增量审查（2026-12-30）
 
@@ -127,7 +170,7 @@
 
 - **证据（修复前 `server.mjs:1064-1068`）**：`const resp = await fetch(.../health); return resp.ok;`。
 - **修复（`server.mjs:1172-1179`）**：读取 JSON 并校验 `health.status === 'ok' && health.name === SERVER_NAME`。
-- **验证**：配置 `name: "other-name"`、PID 文件指向存活进程、端口指向真实服务（其 `/health` 的 `name` 为 `codex-mcp-http-tools`）→ 修复后不再误判"服务已在运行"（日志显示按新实例启动），符合预期。
+- **验证**：配置 `name: "other-name"`、PID 文件指向存活进程、端口指向真实服务（其 `/health` 的 `name` 为 `codex-http-tools`）→ 修复后不再误判"服务已在运行"（日志显示按新实例启动），符合预期。
 
 ### 9. [低] 子进程输出超过 4 MB 被静默丢弃
 

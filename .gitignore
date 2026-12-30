@@ -1,11 +1,15 @@
 # 运行时配置（含访问令牌，绝不提交）
 config.json
 
-# 运行时数据 / 日志 / 截图 / 内置 Node 运行时
+# 运行时数据 / 日志 / 截图 / 内置 Node 运行时 / 局域网 HTTPS 证书私钥
 data/
 logs/
 screenshots/
 runtime/
+certs/
+*.pfx
+*.pem
+*.key
 *.log
 *.pid
 *.bak

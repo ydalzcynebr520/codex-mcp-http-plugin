@@ -41,7 +41,7 @@ $CodexToml  = Join-Path $CodexHome 'config.toml'
 # 辅助函数
 # ---------------------------------------------------------------------------
 function Get-Config {
-    $result = [ordered]@{ name = 'codex-http-tools'; host = '0.0.0.0'; port = 8765; path = '/mcp'; requireToken = $true }
+    $result = [ordered]@{ name = 'codex-http-tools'; host = '127.0.0.1'; port = 8765; path = '/mcp'; requireToken = $true; lan = [ordered]@{ enabled = $false; port = 8766; pfxPath = 'certs/lan-server.pfx'; pfxPassphrase = '' } }
     if (Test-Path -LiteralPath $ConfigPath) {
         try {
             $c = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -144,6 +144,12 @@ function Get-LanIPv4 {
 $Cfg = Get-Config
 $Port = [int]$Cfg['port']
 $EndpointPath = if ($Cfg['path']) { $Cfg['path'] } else { '/mcp' }
+$LanEnabled = $false
+$LanPort = 8766
+if ($Cfg['lan']) {
+    $LanEnabled = ($Cfg['lan'].enabled -eq $true)
+    if ($Cfg['lan'].port) { $LanPort = [int]$Cfg['lan'].port }
+}
 
 switch ($Action) {
     'status' {
@@ -155,7 +161,12 @@ switch ($Action) {
         Write-Host '-----------------------------------------------'
         Write-Host "插件目录:   $Root"
         Write-Host "配置文件:   $ConfigPath"
-        Write-Host "监听配置:   $($Cfg['host']):$Port$EndpointPath"
+        Write-Host "本地监听:   $($Cfg['host']):$Port$EndpointPath（仅回环）"
+        if ($LanEnabled) {
+            Write-Host "局域网监听: HTTPS 0.0.0.0:$LanPort$EndpointPath（显式启用）"
+        } else {
+            Write-Host '局域网监听: 未启用'
+        }
         if ($ids.Count -gt 0) {
             Write-Host "进程状态:   运行中 (PID: $($ids -join ', '))"
         } else {
@@ -168,12 +179,14 @@ switch ($Action) {
         }
         Write-Host ''
         Write-Host "本地端点:   http://127.0.0.1:$Port$EndpointPath"
-        foreach ($ip in @(Get-LanIPv4)) {
-            Write-Host "局域网端点: http://${ip}:$Port$EndpointPath"
+        if ($LanEnabled) {
+            foreach ($ip in @(Get-LanIPv4)) {
+                Write-Host "局域网端点: https://${ip}:${LanPort}$EndpointPath"
+            }
         }
         if ($Cfg['requireToken']) {
             if ($Cfg['token']) { Write-Host "访问令牌:   $($Cfg['token'])" } else { Write-Host '访问令牌:   (未设置)' }
-            Write-Host '认证方式:   Authorization: Bearer <令牌>   （或 ?token=<令牌>）'
+            Write-Host '认证方式:   Authorization: Bearer <令牌>（仅支持请求头，不接受 URL 查询参数）'
         } else {
             Write-Host '认证方式:   未启用令牌校验（config.json 中 requireToken=false）'
         }

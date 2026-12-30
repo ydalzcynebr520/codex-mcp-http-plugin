@@ -2,6 +2,40 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.2.0] - 2026-12-30
+
+安全整改（响应社区维护者安全审查）与通用 MCP 定位调整。
+
+### 破坏性变更
+
+- 默认只监听本机回环 `127.0.0.1:8765`；旧配置中的 `host: 0.0.0.0` 等非回环值会在安装/启动时被强制校正为 `127.0.0.1` 并写回告警
+- 局域网 HTTP 端口不再监听；局域网访问必须显式运行 `install.ps1 -EnableLan` 启用独立 HTTPS 端口（默认 `8766`，自签名证书）
+- 移除 `?token=` 查询参数鉴权，只接受 `Authorization: Bearer <token>` 请求头；使用查询参数会返回 401
+
+### 安全
+
+- `install.ps1`：新增 `-EnableLan`、`-LanPort` 参数；显式启用时用当前用户证书存储生成 RSA 2048/SHA256 自签名证书（SAN 含 `localhost`、计算机名、`127.0.0.1` 与当前局域网 IPv4），导出 `certs/lan-server.pfx`、`.cer`、`.pem`，随机 PFX 密码写入本地 `config.json`
+- `install.ps1`：防火墙规则改为仅针对 HTTPS 端口的 `-Profile Private -RemoteAddress LocalSubnet`；不再使用 `Profile Any`；未启用 `-EnableLan` 时清理旧规则；非管理员会输出管理员命令而不是静默失败
+- `server.mjs`：新增 `node:https` 双监听；新增 `isLoopbackHost` / `normalizePort` / `buildDefaultLanConfig`，`loadConfig` 强制回环 host、校验 `lan.port` 冲突、启用 LAN 且缺少口令时随机生成；`health` 返回 `lan` 状态；`codex_cli_status` 增加 `lan` 概要
+- `server.mjs`：`isAuthorized` 仅读取 `Authorization` 请求头，401 文案明确不接受 URL 查询参数
+- `.gitignore` / `.codexignore`：忽略 `certs/`、`*.pfx`、`*.pem`、`*.key`
+- `service.ps1`：状态输出区分本地回环监听与局域网 HTTPS 监听，认证方式仅请求头
+
+### 变更
+
+- `test-client.mjs`：期望插件版本更新为 `1.2.0`；第 14 项改为断言 `?token=` 返回 401
+- `cli.mjs`：`initialize` 的 `clientInfo.version` 更新为 `1.2.0`
+- `config.example.json`：默认 `host` 改为 `127.0.0.1` 并加入 `lan` 配置块
+- 项目定位改为面向 Codex 及任意支持 Streamable HTTP 的 MCP 客户端（Claude、Cursor、Windsurf 等）；豆包本地技能模板仅作为可选适配，不再作为项目前提
+- `README.md`、`SECURITY.md`、`CODE_REVIEW.md`、`.codex-plugin/plugin.json`、`package.json`、`package-lock.json`、`skills/codex-mcp-http/SKILL.md`、`doubao/SKILL.md` 同步版本与安全说明
+
+### 验证
+
+- `node --check` 对 `server.mjs`、`cli.mjs`、`test-client.mjs` 全部通过；PowerShell 7 与 Windows PowerShell 5.1 解析 `install.ps1` / `service.ps1` / `uninstall.ps1` 均为 0 错误
+- 临时隔离端口验证：`-EnableLan -Port 18765 -LanPort 18766` 生成配置与自签证书；HTTP 仅监听 `127.0.0.1:18765`，HTTPS 监听 `0.0.0.0:18766`；HTTPS `/health`、`tools/list`（17 个工具）正常；`?token=` 返回 401；`test-client.mjs` 46/46 通过
+- 旧配置自动迁移验证：`host: 0.0.0.0` 启动后被改写为 `127.0.0.1`，且不开放任何非回环端口
+- 本机升级部署并启用 `-EnableLan` 后再次运行 46 项自检通过；当前执行环境非管理员，防火墙规则未实际写入，安装脚本正确输出需管理员执行的受限规则命令
+
 ## [1.1.0] - 2026-12-30
 
 ### 新增

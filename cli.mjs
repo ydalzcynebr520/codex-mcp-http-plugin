@@ -172,7 +172,7 @@ async function ensureInitialized() {
   await rpc('initialize', {
     protocolVersion: '2025-06-18',
     capabilities: {},
-    clientInfo: { name: 'codex-mcp-cli', version: '1.1.0' },
+    clientInfo: { name: 'codex-mcp-cli', version: '1.2.0' },
   });
   await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
   initialized = true;

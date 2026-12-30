@@ -1,7 +1,7 @@
 ---
 name: codex-mcp-http
-version: 1.1.0
-description: Guide Codex to use the codex_http_tools MCP server exposed by the local Codex MCP HTTP plugin, including Codex task and session tools.
+version: 1.2.0
+description: Guide Codex and any Streamable HTTP MCP client to use the codex_http_tools MCP server exposed by the local Codex MCP HTTP plugin, including Codex task and session tools.
 author:
   name: ydalzcynebr520
   url: https://github.com/ydalzcynebr520
